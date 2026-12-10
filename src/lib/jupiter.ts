@@ -1,0 +1,429 @@
+import { safeFiniteNumber } from "./math/guards";
+import {
+  computeRoundTripCost,
+  usdToUsdcBaseUnits,
+  type QuoteLadderPoint,
+} from "./math/sizing";
+import {
+  normalizeSolanaMint,
+  STANDARD_SIZE_LADDER_USD,
+  USDC_MINT,
+} from "./presets";
+
+export const JUPITER_SWAP_V2_BASE_URL = "https://api.jup.ag/swap/v2";
+export const MAX_QUOTE_CURVE_JUPITER_CALLS = 12;
+
+function assertServerOnly(): void {
+  if (typeof window !== "undefined") {
+    throw new Error("jupiter.ts must only be imported on the server.");
+  }
+}
+
+export class JupiterApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(`Jupiter Swap V2 error (${status} / ${code}): ${message}`);
+    this.name = "JupiterApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface JupiterRoutePlanStep {
+  readonly percent?: number;
+  readonly bps?: number;
+  readonly usdValue?: number;
+  readonly swapInfo?: {
+    readonly ammKey?: string;
+    readonly label?: string;
+    readonly inputMint?: string;
+    readonly outputMint?: string;
+    readonly inAmount?: string;
+    readonly outAmount?: string;
+  };
+}
+
+export interface JupiterOrderResponse {
+  readonly requestId: string | null;
+  readonly inputMint: string;
+  readonly outputMint: string;
+  readonly inAmount: string;
+  readonly outAmount: string;
+  readonly otherAmountThreshold: string | null;
+  readonly slippageBps: number | null;
+  readonly priceImpactPct: number | null;
+  readonly routePlan: readonly JupiterRoutePlanStep[];
+  readonly transaction: string | null;
+  readonly router: string | null;
+  readonly swapType: string | null;
+  readonly gasless: boolean;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+}
+
+export interface JupiterExecuteResponse {
+  readonly status: string;
+  readonly signature: string | null;
+  readonly slot: string | number | null;
+  readonly solscanUrl: string | null;
+  readonly error: string | null;
+  readonly code: number | string | null;
+}
+
+export interface JupiterClientOptions {
+  readonly apiKey?: string;
+  readonly baseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
+function isNoRoutesResponse(status: number, body: Record<string, unknown> | null): boolean {
+  const errCode = String(body?.errorCode ?? body?.code ?? "").toUpperCase();
+  const errMsg = String(body?.errorMessage ?? body?.error ?? "").toUpperCase();
+  return (
+    status === 400 ||
+    status === 404 ||
+    errCode.includes("NO_ROUTE") ||
+    errCode.includes("ROUTE_NOT_FOUND") ||
+    errCode.includes("COULD_NOT_FIND_ANY_ROUTE") ||
+    errMsg.includes("NO ROUTE") ||
+    errMsg.includes("COULD NOT FIND ANY ROUTE")
+  );
+}
+
+/**
+ * Typed server-only Jupiter Swap V2 client with BigInt base-unit scaling,
+ * Wave 1 + Wave 2 parallel 2-leg round-trip quote ladder, and call counter.
+ */
+export class JupiterClient {
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private callCount = 0;
+
+  constructor(options: JupiterClientOptions = {}) {
+    assertServerOnly();
+    const key = options.apiKey ?? process.env.JUPITER_API_KEY ?? "";
+    if (!key) {
+      throw new Error("Missing server environment variable JUPITER_API_KEY");
+    }
+    this.apiKey = key;
+    this.baseUrl = options.baseUrl ?? JUPITER_SWAP_V2_BASE_URL;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  get callsUsed(): number {
+    return this.callCount;
+  }
+
+  async getOrder(params: {
+    inputMint: string;
+    outputMint: string;
+    amount: bigint | string;
+    slippageBps: number;
+    taker?: string;
+    maxRetries?: number;
+  }): Promise<{ ok: true; order: JupiterOrderResponse } | { ok: false; errorCode: string; errorMessage: string }> {
+    this.callCount += 1;
+    const qs = new URLSearchParams({
+      inputMint: normalizeSolanaMint(params.inputMint),
+      outputMint: normalizeSolanaMint(params.outputMint),
+      amount: typeof params.amount === "bigint" ? params.amount.toString() : params.amount,
+      slippageBps: String(Math.floor(params.slippageBps)),
+    });
+    if (params.taker) {
+      qs.set("taker", params.taker);
+    }
+
+    const url = `${this.baseUrl}/order?${qs.toString()}`;
+    const maxRetries = params.maxRetries ?? 4;
+    let res: Response | null = null;
+    let body: Record<string, unknown> | null = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      res = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          "x-api-key": this.apiKey,
+          accept: "application/json",
+        },
+        cache: "no-store",
+      });
+
+      body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+
+      if (res.ok) {
+        break;
+      }
+
+      const retryable = res.status === 429 || res.status >= 500;
+      if (retryable && attempt < maxRetries) {
+        const retryAfter = Number(res.headers.get("retry-after"));
+        const jitterMs = Math.floor(Math.random() * 200);
+        const backoffMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 4000)
+            : 500 * 2 ** attempt + jitterMs;
+        await new Promise((r) => setTimeout(r, backoffMs));
+        continue;
+      }
+      break;
+    }
+
+    if (!res) {
+      throw new JupiterApiError(502, "UPSTREAM_ERROR", "No response from Jupiter Swap V2");
+    }
+
+    if (!res.ok) {
+      if (isNoRoutesResponse(res.status, body)) {
+        return {
+          ok: false,
+          errorCode: "NO_ROUTES_FOUND",
+          errorMessage: String(
+            body?.errorMessage ?? body?.error ?? "No routes found on Jupiter Swap V2"
+          ),
+        };
+      }
+      throw new JupiterApiError(
+        res.status,
+        String(body?.errorCode ?? body?.code ?? "UPSTREAM_ERROR"),
+        String(body?.errorMessage ?? body?.error ?? res.statusText)
+      );
+    }
+
+    if (!body) {
+      return {
+        ok: false,
+        errorCode: "NO_ROUTES_FOUND",
+        errorMessage: "Empty response from Jupiter Swap V2 /order",
+      };
+    }
+
+    const inAmount = typeof body.inAmount === "string" ? body.inAmount : null;
+    const outAmount = typeof body.outAmount === "string" ? body.outAmount : null;
+
+    if (!inAmount || !outAmount || BigInt(outAmount) <= 0n) {
+      return {
+        ok: false,
+        errorCode: String(body.errorCode ?? "NO_ROUTES_FOUND"),
+        errorMessage: String(
+          body.errorMessage ?? body.error ?? "Jupiter returned zero or missing outAmount"
+        ),
+      };
+    }
+
+    return {
+      ok: true,
+      order: {
+        requestId: typeof body.requestId === "string" ? body.requestId : null,
+        inputMint:
+          typeof body.inputMint === "string"
+            ? body.inputMint
+            : normalizeSolanaMint(params.inputMint),
+        outputMint:
+          typeof body.outputMint === "string"
+            ? body.outputMint
+            : normalizeSolanaMint(params.outputMint),
+        inAmount,
+        outAmount,
+        otherAmountThreshold:
+          typeof body.otherAmountThreshold === "string"
+            ? body.otherAmountThreshold
+            : null,
+        slippageBps: safeFiniteNumber(body.slippageBps),
+        priceImpactPct: safeFiniteNumber(body.priceImpactPct),
+        routePlan: Array.isArray(body.routePlan)
+          ? (body.routePlan as JupiterRoutePlanStep[])
+          : [],
+        transaction:
+          typeof body.transaction === "string" && body.transaction.length > 0
+            ? body.transaction
+            : null,
+        router: typeof body.router === "string" ? body.router : null,
+        swapType: typeof body.swapType === "string" ? body.swapType : null,
+        gasless: Boolean(body.gasless),
+        errorCode: typeof body.errorCode === "string" ? body.errorCode : null,
+        errorMessage: typeof body.errorMessage === "string" ? body.errorMessage : null,
+      },
+    };
+  }
+
+  /**
+   * Executes the 2-wave parallel round-trip quote ladder (<= 12 calls total):
+   * - Ladder: {$250, $1_000, $5_000, $15_000, $50_000} (+ userSizeUsd if not present)
+   * - Wave 1 (parallel): USDC(S) -> mint(Q) in exact BigInt USDC base units
+   * - Wave 2 (parallel): mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
+   * - RT_cost(S) = (S - S_back) / S computed via BigInt
+   */
+  async fetchRoundTripLadder(params: {
+    mint: string;
+    userSizeUsd: number;
+    slippageBps: number;
+  }): Promise<{
+    readonly ladder: readonly QuoteLadderPoint[];
+    readonly jupiterCalls: number;
+    readonly unroutableCount: number;
+  }> {
+    const normalizedMint = normalizeSolanaMint(params.mint);
+    const sizeSet = new Set<number>(STANDARD_SIZE_LADDER_USD);
+    const roundedUserSize = Math.round(params.userSizeUsd * 100) / 100;
+    sizeSet.add(roundedUserSize);
+
+    const sizes = Array.from(sizeSet).sort((a, b) => a - b);
+
+    // Wave 1 (staggered parallel to respect Jupiter free-tier burst limit): Buy leg USDC(S) -> mint(Q)
+    const wave1 = await Promise.all(
+      sizes.map(async (sizeUsd, idx) => {
+        if (idx > 0) {
+          await new Promise((r) => setTimeout(r, idx * 90));
+        }
+        const inAmountUsdc = usdToUsdcBaseUnits(sizeUsd);
+        try {
+          const buyRes = await this.getOrder({
+            inputMint: USDC_MINT,
+            outputMint: normalizedMint,
+            amount: inAmountUsdc,
+            slippageBps: params.slippageBps,
+          });
+          return { sizeUsd, inAmountUsdc, buyRes };
+        } catch (err) {
+          return {
+            sizeUsd,
+            inAmountUsdc,
+            buyRes: {
+              ok: false as const,
+              errorCode: err instanceof JupiterApiError ? err.code : "NO_ROUTES_FOUND",
+              errorMessage: err instanceof Error ? err.message : "Buy quote failed",
+            },
+          };
+        }
+      })
+    );
+
+    // Wave 2 (staggered parallel): Sell leg mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
+    const ladder = await Promise.all(
+      wave1.map(async (leg1, idx): Promise<QuoteLadderPoint> => {
+        if (idx > 0) {
+          await new Promise((r) => setTimeout(r, idx * 90));
+        }
+        if (!leg1.buyRes.ok) {
+          return {
+            sizeUsd: leg1.sizeUsd,
+            routable: false,
+            rtCost: null,
+            inAmountUsdc: leg1.inAmountUsdc.toString(),
+            errorCode: leg1.buyRes.errorCode,
+          };
+        }
+
+        const outAmountToken = leg1.buyRes.order.outAmount;
+        try {
+          const sellRes = await this.getOrder({
+            inputMint: normalizedMint,
+            outputMint: USDC_MINT,
+            amount: outAmountToken,
+            slippageBps: params.slippageBps,
+          });
+
+          if (!sellRes.ok) {
+            return {
+              sizeUsd: leg1.sizeUsd,
+              routable: false,
+              rtCost: null,
+              inAmountUsdc: leg1.inAmountUsdc.toString(),
+              outAmountToken,
+              buyPriceImpactPct: leg1.buyRes.order.priceImpactPct,
+              errorCode: sellRes.errorCode,
+            };
+          }
+
+          const rtCost = computeRoundTripCost(
+            leg1.inAmountUsdc,
+            sellRes.order.outAmount
+          );
+
+          return {
+            sizeUsd: leg1.sizeUsd,
+            routable: true,
+            rtCost,
+            inAmountUsdc: leg1.inAmountUsdc.toString(),
+            outAmountToken,
+            outAmountBackUsdc: sellRes.order.outAmount,
+            buyPriceImpactPct: leg1.buyRes.order.priceImpactPct,
+            sellPriceImpactPct: sellRes.order.priceImpactPct,
+            errorCode: null,
+          };
+        } catch (err) {
+          return {
+            sizeUsd: leg1.sizeUsd,
+            routable: false,
+            rtCost: null,
+            inAmountUsdc: leg1.inAmountUsdc.toString(),
+            outAmountToken,
+            buyPriceImpactPct: leg1.buyRes.order.priceImpactPct,
+            errorCode: err instanceof JupiterApiError ? err.code : "NO_ROUTES_FOUND",
+          };
+        }
+      })
+    );
+
+    const unroutableCount = ladder.filter((pt) => !pt.routable).length;
+
+    return {
+      ladder,
+      jupiterCalls: this.callsUsed,
+      unroutableCount,
+    };
+  }
+
+  async executeOrder(params: {
+    requestId: string;
+    signedTransaction: string;
+  }): Promise<JupiterExecuteResponse> {
+    this.callCount += 1;
+    const url = `${this.baseUrl}/execute`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "x-api-key": this.apiKey,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        requestId: params.requestId,
+        signedTransaction: params.signedTransaction,
+      }),
+      cache: "no-store",
+    });
+
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok) {
+      throw new JupiterApiError(
+        res.status,
+        String(body?.code ?? body?.errorCode ?? "EXECUTE_FAILED"),
+        String(body?.error ?? body?.errorMessage ?? res.statusText)
+      );
+    }
+
+    const signature =
+      typeof body?.signature === "string" && body.signature.length > 0
+        ? body.signature
+        : null;
+
+    return {
+      status: typeof body?.status === "string" ? body.status : "Unknown",
+      signature,
+      slot:
+        typeof body?.slot === "string" || typeof body?.slot === "number"
+          ? body.slot
+          : null,
+      solscanUrl: signature ? `https://solscan.io/tx/${signature}` : null,
+      error: typeof body?.error === "string" ? body.error : null,
+      code:
+        typeof body?.code === "number" || typeof body?.code === "string"
+          ? body.code
+          : null,
+    };
+  }
+}

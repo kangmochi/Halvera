@@ -1,0 +1,99 @@
+{
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "primaryPool": "EP2ib6dYdEeqD8MfE2ezHCxX3kP3K2eLKkirfPm5eyMx",
+  "info": {
+    "data": {
+      "id": "solana_EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+      "type": "token",
+      "attributes": {
+        "address": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+        "name": "dogwifhat",
+        "symbol": "$WIF",
+        "decimals": 6,
+        "image_url": "https://coin-images.coingecko.com/coins/images/33566/large/dogwifhat.jpg",
+        "coingecko_coin_id": "dogwifcoin",
+        "gt_score": 78.41,
+        "gt_score_details": {
+          "pool": 100,
+          "transaction": 64,
+          "creation": 100,
+          "info": 100,
+          "holders": 68.75
+        },
+        "holders": {
+          "count": 264951,
+          "distribution_percentage": {
+            "top_10": "28.4",
+            "11_20": "10.2",
+            "21_40": "11.0",
+            "rest": "50.4"
+          }
+        },
+        "mint_authority": "no",
+        "freeze_authority": "no"
+      }
+    }
+  },
+  "pools": {
+    "data": [
+      {
+        "id": "solana_EP2ib6dYdEeqD8MfE2ezHCxX3kP3K2eLKkirfPm5eyMx",
+        "type": "pool",
+        "attributes": {
+          "address": "EP2ib6dYdEeqD8MfE2ezHCxX3kP3K2eLKkirfPm5eyMx",
+          "name": "$WIF / SOL",
+          "token_price_usd": "0.1178",
+          "reserve_in_usd": "3392680.85",
+          "fdv_usd": "117679651.85",
+          "market_cap_usd": "117690274.78",
+          "volume_usd": { "h24": "4500000" },
+          "pool_created_at": "2023-11-20T20:10:04Z"
+        },
+        "relationships": {
+          "base_token": { "data": { "id": "solana_EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm" } },
+          "quote_token": { "data": { "id": "solana_So11111111111111111111111111111111111111112" } },
+          "dex": { "data": { "id": "raydium" } }
+        }
+      }
+    ]
+  },
+  "top_traders": {
+    "data": {
+      "attributes": {
+        "traders": [
+          {
+            "address": "MfDuWeqSHEqTFVYZ7LoexgAK9dxk7cy4DFJWjWMGVWa",
+            "realized_pnl_usd": "34150021.96",
+            "unrealized_pnl_usd": "0",
+            "total_buy_count": 2741990,
+            "total_sell_count": 2741990
+          },
+          {
+            "address": "DcgVuxrYHCZQUtLgYSddqL12FKYa2qnWcGGyb1H79thc",
+            "realized_pnl_usd": "142000.50",
+            "unrealized_pnl_usd": "12000.00",
+            "total_buy_count": 48,
+            "total_sell_count": 42
+          }
+        ]
+      }
+    }
+  },
+  "top_holders": {
+    "data": {
+      "attributes": {
+        "last_updated_at": "2026-12-10T07:03:47.490Z",
+        "holders": [
+          {
+            "rank": 1,
+            "address": "Holder1111111111111111111111111111111111111",
+            "label": "Raydium Vault",
+            "amount": "50000000",
+            "percentage": "5.0",
+            "value": "5890000"
+          }
+        ]
+      }
+    }
+  }
+}

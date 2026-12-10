@@ -1,0 +1,30 @@
+{
+  "inputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "outputMint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "inAmount": "250000000",
+  "outAmount": "2119413082",
+  "otherAmountThreshold": "2119413082",
+  "swapMode": "ExactIn",
+  "slippageBps": 0,
+  "priceImpactPct": "-0.0010773030129076354",
+  "routePlan": [
+    {
+      "percent": 100,
+      "bps": 10000,
+      "usdValue": 249.96,
+      "swapInfo": {
+        "ammKey": "5g1mPDQMYUc7ic4DwaSGHkvgdykbFZsjiswR8eKfdn8E",
+        "label": "JupiterZ",
+        "inputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        "outputMint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+        "inAmount": "250000000",
+        "outAmount": "2119413082"
+      }
+    }
+  ],
+  "transaction": null,
+  "gasless": true,
+  "requestId": "01a25ec4-e60e-71f3-baaa-f723c99fd22f",
+  "swapType": "rfq",
+  "router": "jupiterz"
+}

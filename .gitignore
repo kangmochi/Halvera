@@ -1,0 +1,13 @@
+# Local secrets — NEVER commit this file
+.env
+.env.local
+.env.*.local
+
+# Dependencies & Next.js build
+node_modules/
+.next/
+out/
+coverage/
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
