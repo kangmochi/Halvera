@@ -1,11 +1,11 @@
-import {
-  getBase64Encoder,
-  getCompiledTransactionMessageDecoder,
-  getTransactionDecoder,
-} from "@solana/kit";
 import { NextRequest, NextResponse } from "next/server";
 import { JupiterApiError, JupiterClient } from "@/lib/jupiter";
-import { verifyAndConsumeOrderToken } from "@/lib/security/order-token";
+import {
+  consumeOrderToken,
+  verifyEd25519Signature,
+  verifyOrderToken,
+  verifyOrderTransactionBinding,
+} from "@/lib/security/order-token";
 import {
   buildRateLimitHeaders,
   extractClientIp,
@@ -150,8 +150,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     });
   }
 
-  // Bind requestId + taker to an unexpired, single-use orderToken minted by /api/swap/order
-  const tokenCheck = verifyAndConsumeOrderToken(
+  // 1. Verify HMAC orderToken (read-only first so failed 422 validations don't burn the token)
+  const tokenCheck = verifyOrderToken(
     parsed.data.orderToken,
     parsed.data.requestId
   );
@@ -168,9 +168,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
-  // Verify signed wire transaction structure, program allowlist, and non-zero signature before forwarding
+  // 2. Verify signed wire transaction structure, approved order policy (taker/feePayer/gasless/slippage),
+  //    program allowlist, and cryptographic Ed25519 signatures before forwarding
   const signedVerification = verifySignedSwapTransaction({
     signedTransactionBase64: parsed.data.signedTransaction,
+    expectedTaker: tokenCheck.taker,
+    expectedFeePayer: tokenCheck.feePayer,
+    allowGasless: tokenCheck.gasless,
+    slippageBps: tokenCheck.slippageBps,
+    verifySignature: verifyEd25519Signature,
   });
   if (!signedVerification.ok) {
     return NextResponse.json(
@@ -186,49 +192,35 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
-  // Verify bound taker is a required signer with a non-zero 64-byte signature
-  // (without requiring byte-identical messageBytes so Phantom Lighthouse guards stay compatible)
-  try {
-    const wireBytes = Uint8Array.from(
-      getBase64Encoder().encode(parsed.data.signedTransaction.trim())
-    );
-    const decodedTx = getTransactionDecoder().decode(wireBytes);
-    const compiledMsg = getCompiledTransactionMessageDecoder().decode(
-      decodedTx.messageBytes
-    );
-    const signerAccounts = compiledMsg.staticAccounts
-      .slice(0, compiledMsg.header.numSignerAccounts)
-      .map((acc) => String(acc));
-    const takerSig = (
-      decodedTx.signatures as Readonly<Record<string, Uint8Array | null>>
-    )[tokenCheck.taker];
-    const hasTakerSig =
-      takerSig instanceof Uint8Array &&
-      takerSig.length === 64 &&
-      takerSig.some((b) => b !== 0);
-
-    if (!signerAccounts.includes(tokenCheck.taker) || !hasTakerSig) {
-      return NextResponse.json(
-        {
-          error:
-            "Signed transaction does not carry a valid signature for the bound order taker.",
-          code: "INVALID_SIGNED_TRANSACTION",
-          verificationCode: "TAKER_SIGNATURE_MISMATCH",
-        },
-        {
-          status: 422,
-          headers: { ...rateHeaders, "Cache-Control": "no-store" },
-        }
-      );
-    }
-  } catch {
+  // 3. Verify signed transaction matches the approved order commitment
+  //    (exact messageHash for gasless/multi-signer; exact messageHash or Lighthouse-only coreIxHash for single-signer)
+  const bindingCheck = verifyOrderTransactionBinding(
+    parsed.data.signedTransaction,
+    tokenCheck
+  );
+  if (!bindingCheck.ok) {
     return NextResponse.json(
       {
-        error: "Unable to verify taker signature on signed transaction.",
+        error: bindingCheck.reason,
         code: "INVALID_SIGNED_TRANSACTION",
+        verificationCode: "ORDER_TRANSACTION_MISMATCH",
       },
       {
         status: 422,
+        headers: { ...rateHeaders, "Cache-Control": "no-store" },
+      }
+    );
+  }
+
+  // 4. Consume single-use orderToken atomically immediately before relaying to Jupiter
+  if (!consumeOrderToken(tokenCheck.replayKey, tokenCheck.remainingTtlMs)) {
+    return NextResponse.json(
+      {
+        error: "Order token has already been used.",
+        code: "ORDER_TOKEN_REPLAYED",
+      },
+      {
+        status: 403,
         headers: { ...rateHeaders, "Cache-Control": "no-store" },
       }
     );

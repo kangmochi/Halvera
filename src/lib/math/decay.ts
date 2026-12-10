@@ -425,31 +425,37 @@ export function findOhlcvCloseAt(
       (minCandleTimestampSec === undefined || candidate.timestamp >= minCandleTimestampSec)
     ) {
       // CoinGecko 1m OHLCV timestamp is candle OPEN time [C, C+60).
-      // When target falls inside an unclosed minute bar, prefer candle.open to guarantee zero look-ahead.
-      const useOpenPrice =
-        target < candidate.timestamp + 60 &&
-        Number.isFinite(candidate.open) &&
-        candidate.open > 0;
+      // When target falls inside an unclosed minute bar, NEVER fall back to future candle.close.
+      if (target < candidate.timestamp + 60) {
+        if (Number.isFinite(candidate.open) && candidate.open > 0) {
+          return {
+            priceUsd: assertPositiveFiniteNumber(candidate.open, "ohlcv.open"),
+            candleTimestamp: candidate.timestamp,
+          };
+        }
+        return null;
+      }
       return {
-        priceUsd: useOpenPrice
-          ? assertPositiveFiniteNumber(candidate.open, "ohlcv.open")
-          : assertPositiveFiniteNumber(candidate.close, "ohlcv.close"),
+        priceUsd: assertPositiveFiniteNumber(candidate.close, "ohlcv.close"),
         candleTimestamp: candidate.timestamp,
       };
     }
   }
 
-  // Check nearest candle just after target within narrow tolerance (e.g. minute alignment)
+  // Check nearest candle just after target within narrow tolerance (e.g. minute alignment).
+  // Use nextCandle.open ONLY (never nextCandle.close, which leaks up to +60s of future price).
   const nextIdx = bestIdx + 1;
   if (nextIdx < len) {
     const nextCandle = sortedCandles[nextIdx];
     if (
       nextCandle &&
       nextCandle.timestamp - target <= maxForwardToleranceSec &&
-      (minCandleTimestampSec === undefined || nextCandle.timestamp >= minCandleTimestampSec)
+      (minCandleTimestampSec === undefined || nextCandle.timestamp >= minCandleTimestampSec) &&
+      Number.isFinite(nextCandle.open) &&
+      nextCandle.open > 0
     ) {
       return {
-        priceUsd: assertPositiveFiniteNumber(nextCandle.close, "ohlcv.close"),
+        priceUsd: assertPositiveFiniteNumber(nextCandle.open, "ohlcv.open"),
         candleTimestamp: nextCandle.timestamp,
       };
     }
@@ -533,7 +539,11 @@ export function computeMedian(values: readonly number[]): number | null {
   }
   const left = copy[mid - 1]!;
   const right = copy[mid]!;
-  return assertFiniteNumber(left + (right - left) / 2, "median");
+  const midVal =
+    (left < 0) !== (right < 0)
+      ? left / 2 + right / 2
+      : left + (right - left) / 2;
+  return assertFiniteNumber(midVal, "median");
 }
 
 /**

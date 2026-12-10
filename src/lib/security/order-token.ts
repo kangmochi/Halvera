@@ -1,9 +1,27 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  createPublicKey,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from "node:crypto";
+import {
+  address,
+  getAddressEncoder,
+  getBase64Encoder,
+  getCompiledTransactionMessageDecoder,
+  getTransactionDecoder,
+} from "@solana/kit";
 import { TtlCache } from "./coalesce";
 import { isValidSolanaAddress } from "./schemas";
+import {
+  COMPUTE_BUDGET_PROGRAM_ID,
+  LIGHTHOUSE_PROGRAM_ID,
+} from "./tx-verify";
 
 export const DEFAULT_ORDER_TOKEN_TTL_MS = 120_000;
-const ORDER_TOKEN_FORMAT_REGEX = /^[A-Za-z0-9_-]{16,440}\.[A-Za-z0-9_-]{43}$/;
+const ORDER_TOKEN_FORMAT_REGEX = /^[A-Za-z0-9_-]{16,700}\.[A-Za-z0-9_-]{43}$/;
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 // Per-instance bounded replay cache keyed by token signature
 const usedOrderTokens = new TtlCache<true>(5_000);
@@ -13,13 +31,34 @@ export type OrderTokenErrorCode =
   | "ORDER_TOKEN_EXPIRED"
   | "ORDER_TOKEN_REPLAYED";
 
+export interface VerifiedOrderToken {
+  readonly ok: true;
+  readonly taker: string;
+  readonly feePayer: string;
+  readonly gasless: boolean;
+  readonly slippageBps: number;
+  readonly messageHash: string | null;
+  readonly coreIxHash: string | null;
+  readonly replayKey: string;
+  readonly remainingTtlMs: number;
+}
+
 export type VerifyOrderTokenResult =
-  | { readonly ok: true; readonly taker: string }
-  | { readonly ok: false; readonly code: OrderTokenErrorCode; readonly reason: string };
+  | VerifiedOrderToken
+  | {
+      readonly ok: false;
+      readonly code: OrderTokenErrorCode;
+      readonly reason: string;
+    };
 
 interface OrderTokenPayload {
   readonly r: string; // requestId
   readonly t: string; // taker
+  readonly fp: string; // approved feePayer
+  readonly g: boolean; // approved allowGasless
+  readonly s: number; // approved slippageBps
+  readonly h?: string; // SHA-256 base64url of original messageBytes
+  readonly ix?: string; // SHA-256 base64url of canonical core instructions (excluding Lighthouse & ComputeBudget)
   readonly e: number; // expiresAtMs (epoch ms)
 }
 
@@ -31,7 +70,7 @@ function assertServerOnly(): void {
 
 function getSigningKey(): string {
   assertServerOnly();
-  const key = process.env.JUPITER_API_KEY ?? "";
+  const key = process.env.ORDER_TOKEN_SECRET ?? process.env.JUPITER_API_KEY ?? "";
   if (!key) {
     throw new Error("Missing server environment variable JUPITER_API_KEY");
   }
@@ -40,18 +79,178 @@ function getSigningKey(): string {
 
 function computeMac(payloadB64: string, key: string): Buffer {
   return createHmac("sha256", key)
-    .update("halvera-order-token-v1:")
+    .update("halvera-order-token-v2:")
     .update(payloadB64)
     .digest();
 }
 
 /**
- * Issues a stateless HMAC-SHA256 order token binding (requestId, taker, exp)
- * so POST /api/swap/execute only relays orders minted by our own /api/swap/order.
+ * Cryptographically verifies an Ed25519 signature over Solana transaction messageBytes
+ * against the base58 public key using Node.js native node:crypto (zero extra deps).
+ */
+export function verifyEd25519Signature(
+  messageBytes: Uint8Array,
+  signerAddress: string,
+  signatureBytes: Uint8Array
+): boolean {
+  assertServerOnly();
+  if (signatureBytes.length !== 64 || !isValidSolanaAddress(signerAddress)) {
+    return false;
+  }
+  try {
+    const rawPubkey = Uint8Array.from(
+      getAddressEncoder().encode(address(signerAddress))
+    );
+    if (rawPubkey.length !== 32) {
+      return false;
+    }
+    const spkiDer = Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(rawPubkey)]);
+    const publicKey = createPublicKey({
+      key: spkiDer,
+      format: "der",
+      type: "spki",
+    });
+    return cryptoVerify(
+      null,
+      Buffer.from(messageBytes),
+      publicKey,
+      Buffer.from(signatureBytes)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface TransactionBinding {
+  readonly messageHash: string;
+  readonly coreIxHash: string;
+}
+
+/**
+ * Computes two cryptographic commitments for a base64 wire transaction:
+ * 1. `messageHash`: SHA-256 of exact compiled `messageBytes` (enforced strictly on
+ *    multi-signer / gasless transactions).
+ * 2. `coreIxHash`: SHA-256 of all non-Lighthouse, non-ComputeBudget instructions
+ *    (programId, resolved accounts / ALT indices, and raw data) so single-signer
+ *    Phantom Lighthouse guard insertions stay compatible while any substituted
+ *    or altered swap transaction is rejected.
+ */
+export function computeTransactionBinding(
+  transactionBase64: string
+): TransactionBinding | null {
+  assertServerOnly();
+  try {
+    const wireBytes = Uint8Array.from(
+      getBase64Encoder().encode(transactionBase64.trim())
+    );
+    const [decodedTx, txOffset] = getTransactionDecoder().read(wireBytes, 0);
+    if (txOffset !== wireBytes.length) return null;
+    const [compiledMsg, msgOffset] = getCompiledTransactionMessageDecoder().read(
+      decodedTx.messageBytes,
+      0
+    );
+    if (msgOffset !== decodedTx.messageBytes.length) return null;
+    if (compiledMsg.version !== "legacy" && compiledMsg.version !== 0) {
+      return null;
+    }
+
+    const messageHash = createHash("sha256")
+      .update(Buffer.from(decodedTx.messageBytes))
+      .digest("base64url");
+
+    const staticAccounts = compiledMsg.staticAccounts.map((acc) => String(acc));
+    const coreHash = createHash("sha256");
+    coreHash.update(`v:${String(compiledMsg.version)}\n`);
+    coreHash.update(`bh:${String(compiledMsg.lifetimeToken)}\n`);
+    coreHash.update(`fp:${staticAccounts[0] ?? ""}\n`);
+
+    const altLookups =
+      compiledMsg.version === 0 && "addressTableLookups" in compiledMsg
+        ? compiledMsg.addressTableLookups ?? []
+        : [];
+    for (const lookup of altLookups) {
+      coreHash.update(
+        `alt:${String(lookup.lookupTableAddress)}:${lookup.writableIndexes.join(",")}:${lookup.readonlyIndexes.join(",")}\n`
+      );
+    }
+
+    for (const ix of compiledMsg.instructions) {
+      const programId = staticAccounts[ix.programAddressIndex] ?? `idx:${ix.programAddressIndex}`;
+      if (
+        programId === LIGHTHOUSE_PROGRAM_ID ||
+        programId === COMPUTE_BUDGET_PROGRAM_ID
+      ) {
+        continue;
+      }
+      const accTokens = (ix.accountIndices ?? []).map((idx) =>
+        idx < staticAccounts.length ? staticAccounts[idx]! : `alt:${idx - staticAccounts.length}`
+      );
+      const dataHex = ix.data ? Buffer.from(ix.data).toString("hex") : "";
+      coreHash.update(`ix:${programId}|${accTokens.join(",")}|${dataHex}\n`);
+    }
+
+    return {
+      messageHash,
+      coreIxHash: coreHash.digest("base64url"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies that a signed transaction submitted to /api/swap/execute matches
+ * the approved order transaction committed in the HMAC orderToken.
+ */
+export function verifyOrderTransactionBinding(
+  signedTransactionBase64: string,
+  bound: Pick<VerifiedOrderToken, "gasless" | "messageHash" | "coreIxHash">
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (!bound.messageHash && !bound.coreIxHash) {
+    return { ok: true };
+  }
+  const actual = computeTransactionBinding(signedTransactionBase64);
+  if (!actual) {
+    return {
+      ok: false,
+      reason: "Unable to compute transaction binding for signed transaction.",
+    };
+  }
+  if (bound.messageHash && actual.messageHash === bound.messageHash) {
+    return { ok: true };
+  }
+  // Multi-signer / gasless transactions must never mutate messageBytes after order approval
+  if (bound.gasless) {
+    return {
+      ok: false,
+      reason:
+        "Signed gasless transaction message bytes differ from the approved order.",
+    };
+  }
+  // Single-signer transactions may only add Lighthouse / ComputeBudget guards while keeping core swap instructions identical
+  if (bound.coreIxHash && actual.coreIxHash === bound.coreIxHash) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    reason:
+      "Signed transaction instructions do not match the approved order.",
+  };
+}
+
+/**
+ * Issues a stateless HMAC-SHA256 order token binding
+ * (requestId, taker, feePayer, gasless, slippageBps, messageHash, coreIxHash, exp)
+ * so POST /api/swap/execute only relays verified orders minted by /api/swap/order.
  */
 export function signOrderToken(params: {
   readonly requestId: string;
   readonly taker: string;
+  readonly feePayer?: string;
+  readonly gasless?: boolean;
+  readonly slippageBps?: number;
+  readonly messageHash?: string | null;
+  readonly coreIxHash?: string | null;
   readonly ttlMs?: number;
 }): string {
   const key = getSigningKey();
@@ -59,6 +258,14 @@ export function signOrderToken(params: {
   const payload: OrderTokenPayload = {
     r: params.requestId,
     t: params.taker,
+    fp: params.feePayer ?? params.taker,
+    g: Boolean(params.gasless),
+    s:
+      params.slippageBps !== undefined && Number.isInteger(params.slippageBps)
+        ? params.slippageBps
+        : 50,
+    ...(params.messageHash ? { h: params.messageHash } : {}),
+    ...(params.coreIxHash ? { ix: params.coreIxHash } : {}),
     e: Date.now() + ttlMs,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString(
@@ -69,10 +276,11 @@ export function signOrderToken(params: {
 }
 
 /**
- * Verifies an order token's HMAC signature, requestId binding, expiration, and
- * single-use replay status, returning the bound taker address on success.
+ * Verifies an order token's HMAC signature, requestId binding, policy fields,
+ * expiration, and replay status WITHOUT consuming it yet (call `consumeOrderToken`
+ * right before relaying to Jupiter so failed 422 validations don't burn the token).
  */
-export function verifyAndConsumeOrderToken(
+export function verifyOrderToken(
   token: string,
   requestId: string
 ): VerifyOrderTokenResult {
@@ -136,9 +344,16 @@ export function verifyAndConsumeOrderToken(
   if (
     typeof rec.r !== "string" ||
     typeof rec.t !== "string" ||
+    typeof rec.fp !== "string" ||
+    typeof rec.g !== "boolean" ||
+    typeof rec.s !== "number" ||
+    !Number.isInteger(rec.s) ||
+    rec.s < 10 ||
+    rec.s > 500 ||
     typeof rec.e !== "number" ||
     !Number.isFinite(rec.e) ||
-    !isValidSolanaAddress(rec.t)
+    !isValidSolanaAddress(rec.t) ||
+    !isValidSolanaAddress(rec.fp)
   ) {
     return {
       ok: false,
@@ -175,9 +390,52 @@ export function verifyAndConsumeOrderToken(
   }
 
   const remainingTtlMs = Math.max(1_000, rec.e - now);
-  usedOrderTokens.set(replayKey, true, remainingTtlMs, 0);
+  return {
+    ok: true,
+    taker: rec.t,
+    feePayer: rec.fp,
+    gasless: rec.g,
+    slippageBps: rec.s,
+    messageHash: typeof rec.h === "string" ? rec.h : null,
+    coreIxHash: typeof rec.ix === "string" ? rec.ix : null,
+    replayKey,
+    remainingTtlMs,
+  };
+}
 
-  return { ok: true, taker: rec.t };
+/**
+ * Marks a previously verified order token as consumed (single-use replay guard).
+ * Returns false if another concurrent request consumed it first.
+ */
+export function consumeOrderToken(
+  replayKey: string,
+  remainingTtlMs: number
+): boolean {
+  const existing = usedOrderTokens.get(replayKey);
+  if (existing && !existing.stale) {
+    return false;
+  }
+  usedOrderTokens.set(replayKey, true, Math.max(1_000, remainingTtlMs), 0);
+  return true;
+}
+
+/**
+ * Convenience helper that verifies and immediately consumes an order token.
+ */
+export function verifyAndConsumeOrderToken(
+  token: string,
+  requestId: string
+): VerifyOrderTokenResult {
+  const verified = verifyOrderToken(token, requestId);
+  if (!verified.ok) return verified;
+  if (!consumeOrderToken(verified.replayKey, verified.remainingTtlMs)) {
+    return {
+      ok: false,
+      code: "ORDER_TOKEN_REPLAYED",
+      reason: "Order token has already been used.",
+    };
+  }
+  return verified;
 }
 
 export function resetOrderTokenReplayCache(): void {

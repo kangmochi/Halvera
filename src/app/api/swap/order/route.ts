@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { JupiterApiError, JupiterClient } from "@/lib/jupiter";
 import { evaluateEdgeGate, usdToUsdcBaseUnits } from "@/lib/math/sizing";
 import { normalizeSolanaMint, USDC_MINT } from "@/lib/presets";
-import { signOrderToken } from "@/lib/security/order-token";
+import {
+  computeTransactionBinding,
+  signOrderToken,
+} from "@/lib/security/order-token";
 import {
   buildRateLimitHeaders,
   extractClientIp,
@@ -258,18 +261,31 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const outAmountValid = UNSIGNED_INT_REGEX.test(order.outAmount);
     const parsedIn = inAmountValid ? BigInt(order.inAmount) : 0n;
     const parsedOut = outAmountValid ? BigInt(order.outAmount) : 0n;
+    const effectiveSlippageBps =
+      order.slippageBps !== null &&
+      Number.isInteger(order.slippageBps) &&
+      order.slippageBps >= 0 &&
+      order.slippageBps <= slippageBps
+        ? order.slippageBps
+        : null;
+    const slippageIntegerValid =
+      order.slippageBps === null || effectiveSlippageBps !== null;
+    const minThreshold =
+      (parsedOut * BigInt(10_000 - (effectiveSlippageBps ?? slippageBps))) /
+      10_000n;
     const thresholdValid =
       order.otherAmountThreshold === null ||
       (UNSIGNED_INT_REGEX.test(order.otherAmountThreshold) &&
-        BigInt(order.otherAmountThreshold) > 0n &&
+        BigInt(order.otherAmountThreshold) >= minThreshold &&
         BigInt(order.otherAmountThreshold) <= parsedOut);
 
     if (
       normalizeSolanaMint(order.inputMint) !== USDC_MINT ||
       normalizeSolanaMint(order.outputMint) !== normalizedMint ||
       parsedIn <= 0n ||
-      parsedIn > rawUsdcAmount ||
+      parsedIn !== rawUsdcAmount ||
       parsedOut <= 0n ||
+      !slippageIntegerValid ||
       !thresholdValid
     ) {
       return NextResponse.json(
@@ -346,9 +362,17 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const txBinding = computeTransactionBinding(order.transaction);
+    const approvedFeePayer =
+      order.gasless && order.signatureFeePayer ? order.signatureFeePayer : taker;
     const orderToken = signOrderToken({
       requestId: order.requestId,
       taker,
+      feePayer: approvedFeePayer,
+      gasless: order.gasless,
+      slippageBps,
+      messageHash: txBinding?.messageHash ?? null,
+      coreIxHash: txBinding?.coreIxHash ?? null,
     });
 
     return NextResponse.json(

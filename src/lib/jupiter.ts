@@ -13,6 +13,7 @@ import { isValidSolanaAddress } from "./security/schemas";
 
 export const JUPITER_SWAP_V2_BASE_URL = "https://api.jup.ag/swap/v2";
 export const MAX_QUOTE_CURVE_JUPITER_CALLS = 12;
+export const MAX_JUPITER_PHYSICAL_CALLS = 24;
 const UNSIGNED_INT_STRING_REGEX = /^\d+$/;
 const BASE58_SIGNATURE_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const ORDER_FETCH_TIMEOUT_MS = 8_000;
@@ -81,6 +82,7 @@ export interface JupiterExecuteResponse {
 export interface JupiterClientOptions {
   readonly apiKey?: string;
   readonly baseUrl?: string;
+  readonly maxCalls?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -141,6 +143,7 @@ function parseNonZeroErrorCode(value: unknown): string | null {
 export class JupiterClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly maxCalls: number;
   private readonly fetchImpl: typeof fetch;
   private callCount = 0;
 
@@ -152,6 +155,7 @@ export class JupiterClient {
     }
     this.apiKey = key;
     this.baseUrl = options.baseUrl ?? JUPITER_SWAP_V2_BASE_URL;
+    this.maxCalls = options.maxCalls ?? MAX_JUPITER_PHYSICAL_CALLS;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -183,6 +187,13 @@ export class JupiterClient {
     let body: Record<string, unknown> | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (this.callCount >= this.maxCalls) {
+        throw new JupiterApiError(
+          429,
+          "JUPITER_BUDGET_EXCEEDED",
+          `Jupiter physical HTTP call budget exceeded (max ${this.maxCalls} calls).`
+        );
+      }
       this.callCount += 1;
       res = await this.fetchImpl(url, {
         method: "GET",

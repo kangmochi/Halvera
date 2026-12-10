@@ -1,9 +1,11 @@
+import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import {
   AccountRole,
   address,
   appendTransactionMessageInstruction,
   compileTransaction,
   createTransactionMessage,
+  getAddressDecoder,
   getBase64Decoder,
   getBase64EncodedWireTransaction,
   getBase64Encoder,
@@ -20,9 +22,11 @@ import { POST as postSwapOrder } from "../src/app/api/swap/order/route";
 import { JupiterApiError, JupiterClient } from "../src/lib/jupiter";
 import { HALVERA_DISCLAIMER, USDC_MINT } from "../src/lib/presets";
 import {
+  computeTransactionBinding,
   resetOrderTokenReplayCache,
   signOrderToken,
   verifyAndConsumeOrderToken,
+  verifyEd25519Signature,
 } from "../src/lib/security/order-token";
 import {
   swapExecuteRateLimiter,
@@ -87,6 +91,35 @@ function makeJupiterSwapIx(taker: string): Instruction {
     programAddress: address(JUPITER_V6_PROGRAM),
     accounts: [{ address: address(taker), role: AccountRole.WRITABLE_SIGNER }],
     data: new Uint8Array([0xe5, 0x17, 0xcb, 0x97, 0x7a, 0xe3, 0xad, 0x2a]),
+  };
+}
+
+function makeRealEd25519Signer(): {
+  address: string;
+  signTxBase64: (unsignedB64: string) => string;
+} {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spkiDer = publicKey.export({ format: "der", type: "spki" });
+  const rawPubkey32 = new Uint8Array(spkiDer.subarray(spkiDer.length - 32));
+  const signerAddress = String(getAddressDecoder().decode(rawPubkey32));
+  return {
+    address: signerAddress,
+    signTxBase64: (unsignedB64: string) => {
+      const decoded = getTransactionDecoder().decode(
+        getBase64Encoder().encode(unsignedB64)
+      );
+      const sig = new Uint8Array(
+        cryptoSign(null, Buffer.from(decoded.messageBytes), privateKey)
+      );
+      const signedWire = getTransactionEncoder().encode({
+        ...decoded,
+        signatures: {
+          ...decoded.signatures,
+          [address(signerAddress)]: sig,
+        } as typeof decoded.signatures,
+      });
+      return String(getBase64Decoder().decode(signedWire));
+    },
   };
 }
 
@@ -762,14 +795,17 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
   });
 
   it("rejects unsigned tx (422, 0 upstream calls) and turns HTTP 200 status=Failed into 422 on /api/swap/execute", async () => {
-    const unsignedB64 = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER)]);
+    const signer = makeRealEd25519Signer();
+    const unsignedB64 = buildWireTransaction(0, signer.address, [
+      makeJupiterSwapIx(signer.address),
+    ]);
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
 
     process.env.JUPITER_API_KEY = process.env.JUPITER_API_KEY || "test-key";
     const unsignedOrderToken = signOrderToken({
       requestId: "req-unsigned-1",
-      taker: TAKER,
+      taker: signer.address,
     });
     const unsignedRes = await postSwapExecute(
       new NextRequest("http://localhost:3000/api/swap/execute", {
@@ -788,18 +824,8 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
     expect(unsignedRes.status).toBe(422);
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // Validly signed tx where Jupiter returns HTTP 200 { status: "Failed", error: "Slippage" }
-    const decoded = getTransactionDecoder().decode(
-      getBase64Encoder().encode(unsignedB64)
-    );
-    const signedWire = getTransactionEncoder().encode({
-      ...decoded,
-      signatures: {
-        ...decoded.signatures,
-        [address(TAKER)]: new Uint8Array(64).fill(9),
-      } as typeof decoded.signatures,
-    });
-    const signedB64 = String(getBase64Decoder().decode(signedWire));
+    // Validly Ed25519-signed tx where Jupiter returns HTTP 200 { status: "Failed", error: "Slippage" }
+    const signedB64 = signer.signTxBase64(unsignedB64);
 
     vi.stubGlobal(
       "fetch",
@@ -816,9 +842,12 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
       )
     );
 
+    const binding = computeTransactionBinding(unsignedB64);
     const failedOrderToken = signOrderToken({
       requestId: "req-failed-1",
-      taker: TAKER,
+      taker: signer.address,
+      messageHash: binding?.messageHash,
+      coreIxHash: binding?.coreIxHash,
     });
     const failedRes = await postSwapExecute(
       new NextRequest("http://localhost:3000/api/swap/execute", {
@@ -858,7 +887,7 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
 
     // First valid verify consumes token
     const first = verifyAndConsumeOrderToken(token, "req-hmac-1");
-    expect(first).toEqual({ ok: true, taker: TAKER });
+    expect(first).toMatchObject({ ok: true, taker: TAKER });
 
     // Second verify -> ORDER_TOKEN_REPLAYED
     const replay = verifyAndConsumeOrderToken(token, "req-hmac-1");
@@ -896,19 +925,12 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
     expect(forgedRes.status).toBe(403);
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // Signed by ATTACKER instead of the bound TAKER -> 422 TAKER_SIGNATURE_MISMATCH (0 upstream calls)
-    const attackerUnsignedB64 = buildWireTransaction(0, ATTACKER, [makeJupiterSwapIx(ATTACKER)]);
-    const attackerDecoded = getTransactionDecoder().decode(
-      getBase64Encoder().encode(attackerUnsignedB64)
-    );
-    const attackerSignedWire = getTransactionEncoder().encode({
-      ...attackerDecoded,
-      signatures: {
-        ...attackerDecoded.signatures,
-        [address(ATTACKER)]: new Uint8Array(64).fill(3),
-      } as typeof attackerDecoded.signatures,
-    });
-    const attackerSignedB64 = String(getBase64Decoder().decode(attackerSignedWire));
+    // Signed by ATTACKER (real Ed25519) instead of the bound TAKER -> 422 MISSING_SIGNATURE (0 upstream calls)
+    const attackerSigner = makeRealEd25519Signer();
+    const attackerUnsignedB64 = buildWireTransaction(0, attackerSigner.address, [
+      makeJupiterSwapIx(attackerSigner.address),
+    ]);
+    const attackerSignedB64 = attackerSigner.signTxBase64(attackerUnsignedB64);
     const boundToTakerToken = signOrderToken({
       requestId: "req-taker-mismatch-1",
       taker: TAKER,
@@ -932,8 +954,142 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
       code: string;
       verificationCode?: string;
     };
-    expect(mismatchBody.verificationCode).toBe("TAKER_SIGNATURE_MISMATCH");
+    expect(mismatchBody.verificationCode).toBe("MISSING_SIGNATURE");
     expect(fetchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("Stage 4 (R-C1, R-C2, R-M1, R-M8): rejects fake Ed25519 sigs & substituted txs, keeps Phantom Lighthouse compatible, and does not burn token on 422", async () => {
+    process.env.JUPITER_API_KEY = process.env.JUPITER_API_KEY || "test-key";
+    const signer = makeRealEd25519Signer();
+    const approvedUnsigned = buildWireTransaction(0, signer.address, [
+      makeComputeBudgetIx(),
+      makeJupiterSwapIx(signer.address),
+    ]);
+    const binding = computeTransactionBinding(approvedUnsigned);
+    expect(binding).not.toBeNull();
+
+    // 1. Fake 64-byte non-zero signature (fill(7)) is rejected cryptographically (R-C2)
+    const decoded = getTransactionDecoder().decode(
+      getBase64Encoder().encode(approvedUnsigned)
+    );
+    const fakeSigWire = getTransactionEncoder().encode({
+      ...decoded,
+      signatures: {
+        ...decoded.signatures,
+        [address(signer.address)]: new Uint8Array(64).fill(7),
+      } as typeof decoded.signatures,
+    });
+    const fakeSignedB64 = String(getBase64Decoder().decode(fakeSigWire));
+    const fakeVerify = verifySignedSwapTransaction({
+      signedTransactionBase64: fakeSignedB64,
+      expectedTaker: signer.address,
+      verifySignature: verifyEd25519Signature,
+    });
+    expect(fakeVerify.ok).toBe(false);
+    if (!fakeVerify.ok) expect(fakeVerify.code).toBe("INVALID_SIGNATURE");
+
+    // 2. Verify-before-consume (R-M1): submitting fake sig (422) must NOT burn orderToken!
+    const fetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          status: "Success",
+          signature: "5".repeat(88),
+          slot: 12345,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+    );
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const token = signOrderToken({
+      requestId: "req-stage4-1",
+      taker: signer.address,
+      feePayer: signer.address,
+      gasless: false,
+      slippageBps: 50,
+      messageHash: binding!.messageHash,
+      coreIxHash: binding!.coreIxHash,
+    });
+
+    const badSigRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.91" },
+        body: JSON.stringify({
+          requestId: "req-stage4-1",
+          signedTransaction: fakeSignedB64,
+          orderToken: token,
+        }),
+      })
+    );
+    expect(badSigRes.status).toBe(422);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // 3. Substituted different transaction with real Ed25519 signature -> 422 ORDER_TRANSACTION_MISMATCH (R-C1)
+    const differentSwapIx: Instruction = {
+      programAddress: address(JUPITER_V6_PROGRAM),
+      accounts: [{ address: address(signer.address), role: AccountRole.WRITABLE_SIGNER }],
+      data: new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+    };
+    const swappedUnsigned = buildWireTransaction(0, signer.address, [differentSwapIx]);
+    const swappedSigned = signer.signTxBase64(swappedUnsigned);
+    const swappedRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.92" },
+        body: JSON.stringify({
+          requestId: "req-stage4-1",
+          signedTransaction: swappedSigned,
+          orderToken: token,
+        }),
+      })
+    );
+    expect(swappedRes.status).toBe(422);
+    expect(((await swappedRes.json()) as { verificationCode?: string }).verificationCode).toBe(
+      "ORDER_TRANSACTION_MISMATCH"
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // 4. Same token STILL valid after two 422 rejections, and accepts Phantom Lighthouse guard appended!
+    const lighthouseIx: Instruction = {
+      programAddress: address(LIGHTHOUSE_PROGRAM_ID),
+      accounts: [{ address: address(signer.address), role: AccountRole.READONLY }],
+      data: new Uint8Array([1, 0, 0, 0]),
+    };
+    const phantomUnsigned = buildWireTransaction(0, signer.address, [
+      makeComputeBudgetIx(),
+      makeJupiterSwapIx(signer.address),
+      lighthouseIx,
+    ]);
+    const phantomSigned = signer.signTxBase64(phantomUnsigned);
+    const okRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.93" },
+        body: JSON.stringify({
+          requestId: "req-stage4-1",
+          signedTransaction: phantomSigned,
+          orderToken: token,
+        }),
+      })
+    );
+    expect(okRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // 5. Replay after successful relay -> 403 ORDER_TOKEN_REPLAYED
+    const replayRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.94" },
+        body: JSON.stringify({
+          requestId: "req-stage4-1",
+          signedTransaction: phantomSigned,
+          orderToken: token,
+        }),
+      })
+    );
+    expect(replayRes.status).toBe(403);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it("GAP-2: blocks live >15% priceImpactPct or >5% outAmount drift (409 QUOTE_DRIFT_EXCEEDED) and mints valid orderToken on clean 200 order", async () => {
@@ -1098,7 +1254,7 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
             outputMint: MINT,
             inAmount: "500000000",
             outAmount: "990000000",
-            otherAmountThreshold: "985000000",
+            otherAmountThreshold: "985050000",
             slippageBps: 50,
             priceImpactPct: "-0.22",
             routePlan: [],
@@ -1125,7 +1281,7 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
             outputMint: MINT,
             inAmount: "500000000",
             outAmount: "940000000",
-            otherAmountThreshold: "935000000",
+            otherAmountThreshold: "935300000",
             slippageBps: 50,
             priceImpactPct: "-0.02",
             routePlan: [],
@@ -1152,7 +1308,7 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
             outputMint: MINT,
             inAmount: "500000000",
             outAmount: "995000000",
-            otherAmountThreshold: "990000000",
+            otherAmountThreshold: "990025000",
             slippageBps: 50,
             priceImpactPct: "-0.005",
             routePlan: [],
@@ -1169,10 +1325,41 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
       orderToken: string;
     };
     expect(okBody.requestId).toBe("req-clean-200");
-    expect(verifyAndConsumeOrderToken(okBody.orderToken, "req-clean-200")).toEqual({
+    expect(verifyAndConsumeOrderToken(okBody.orderToken, "req-clean-200")).toMatchObject({
       ok: true,
       taker: TAKER,
+      feePayer: TAKER,
+      gasless: false,
+      slippageBps: 50,
     });
+
+    // R-H1: inAmount !== rawUsdcAmount ("1" vs "500000000"), fractional slippage (9.5), or threshold "1" -> 422 ORDER_QUOTE_MISMATCH
+    for (const badOrder of [
+      { inAmount: "1", outAmount: "995000000", otherAmountThreshold: "990000000", slippageBps: 50 },
+      { inAmount: "500000000", outAmount: "995000000", otherAmountThreshold: "1", slippageBps: 50 },
+      { inAmount: "500000000", outAmount: "995000000", otherAmountThreshold: "990000000", slippageBps: 9.5 },
+    ]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              requestId: "req-bad-quote",
+              inputMint: USDC_MINT,
+              outputMint: MINT,
+              ...badOrder,
+              priceImpactPct: "-0.005",
+              routePlan: [],
+              transaction: cleanTxB64,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          )
+        )
+      );
+      const badQuoteRes = await postSwapOrder(makeOrderReq("198.51.100.90"));
+      expect(badQuoteRes.status).toBe(422);
+      expect(((await badQuoteRes.json()) as { code: string }).code).toBe("ORDER_QUOTE_MISMATCH");
+    }
   });
 
   it("counts every physical HTTP retry attempt in JupiterClient.callsUsed", async () => {
@@ -1211,6 +1398,31 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
     expect(res.ok).toBe(true);
     expect(attempts).toBe(3);
     expect(client.callsUsed).toBe(3);
+
+    // R-M2: hard physical maxCalls budget cap stops runaway retries
+    let cappedAttempts = 0;
+    const cappedClient = new JupiterClient({
+      apiKey: "test-key",
+      maxCalls: 2,
+      fetchImpl: (async () => {
+        cappedAttempts += 1;
+        return new Response(JSON.stringify({ error: "Rate limited" }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "0" },
+        });
+      }) as typeof fetch,
+    });
+    await expect(
+      cappedClient.getOrder({
+        inputMint: USDC_MINT,
+        outputMint: TAKER,
+        amount: 10_000_000n,
+        slippageBps: 50,
+        maxRetries: 4,
+      })
+    ).rejects.toThrow(/JUPITER_BUDGET_EXCEEDED/);
+    expect(cappedAttempts).toBe(2);
+    expect(cappedClient.callsUsed).toBe(2);
   }, 10_000);
 
   it("rethrows Jupiter 429/503 outages in fetchRoundTripLadder instead of caching NO_ROUTES_FOUND", async () => {

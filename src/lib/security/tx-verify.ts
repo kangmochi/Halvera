@@ -129,7 +129,8 @@ export type TxVerificationErrorCode =
   | "UNEXPECTED_TOKEN_SET_AUTHORITY"
   | "UNEXPECTED_TOKEN_CLOSE_ACCOUNT"
   | "UNEXPECTED_TOKEN_INSTRUCTION"
-  | "MISSING_SIGNATURE";
+  | "MISSING_SIGNATURE"
+  | "INVALID_SIGNATURE";
 
 export interface VerifySwapTransactionInput {
   readonly transactionBase64: string;
@@ -168,6 +169,15 @@ export type TxVerificationResult =
 
 export interface VerifySignedSwapTransactionInput {
   readonly signedTransactionBase64: string;
+  readonly expectedTaker?: string;
+  readonly expectedFeePayer?: string;
+  readonly allowGasless?: boolean;
+  readonly slippageBps?: number;
+  readonly verifySignature?: (
+    messageBytes: Uint8Array,
+    signerAddress: string,
+    signature: Uint8Array
+  ) => boolean;
   readonly allowedSystemTransferRecipients?: readonly string[];
   readonly maxAllowedTipLamports?: bigint;
   readonly maxAllowedPriorityFeeLamports?: bigint;
@@ -248,7 +258,7 @@ export function verifySwapTransaction(
   if (
     input.quotedSlippageBps !== undefined &&
     input.quotedSlippageBps !== null &&
-    (!Number.isFinite(input.quotedSlippageBps) ||
+    (!Number.isInteger(input.quotedSlippageBps) ||
       input.quotedSlippageBps < 0 ||
       input.quotedSlippageBps > effectiveMaxQuotedSlippage)
   ) {
@@ -863,9 +873,10 @@ export function verifySignedSwapTransaction(
   const sigEntries = Object.entries(decodedTx.signatures) as Array<
     [string, Uint8Array | null]
   >;
-  const signedAddresses = sigEntries
-    .filter(([, sig]) => isNonZeroSignature(sig))
-    .map(([addr]) => addr);
+  const nonZeroSigEntries = sigEntries.filter(
+    (entry): entry is [string, Uint8Array] => isNonZeroSignature(entry[1])
+  );
+  const signedAddresses = nonZeroSigEntries.map(([addr]) => addr);
 
   if (signedAddresses.length === 0) {
     return {
@@ -883,16 +894,43 @@ export function verifySignedSwapTransaction(
     };
   }
 
+  if (input.verifySignature) {
+    const rawMsgBytes = Uint8Array.from(decodedTx.messageBytes);
+    for (const [signerAddr, sigBytes] of nonZeroSigEntries) {
+      if (!input.verifySignature(rawMsgBytes, signerAddr, sigBytes)) {
+        return {
+          ok: false,
+          code: "INVALID_SIGNATURE",
+          reason: `Ed25519 signature verification failed for signer ${signerAddr}.`,
+        };
+      }
+    }
+  }
+
   const nonFeePayerSigner = signedAddresses.find((addr) => addr !== feePayer);
-  const inferredTaker =
-    numSigners === 1 ? feePayer : (nonFeePayerSigner ?? feePayer);
+  const effectiveTaker =
+    input.expectedTaker ??
+    (numSigners === 1 ? feePayer : (nonFeePayerSigner ?? feePayer));
+  const effectiveAllowGasless =
+    input.allowGasless !== undefined ? input.allowGasless : numSigners > 1;
+  const effectiveFeePayer =
+    input.expectedFeePayer ?? (effectiveAllowGasless ? feePayer : effectiveTaker);
+  const effectiveSlippageBps = input.slippageBps ?? 50;
+
+  if (!signedAddresses.includes(effectiveTaker)) {
+    return {
+      ok: false,
+      code: "MISSING_SIGNATURE",
+      reason: "Signed transaction is missing the required taker signature.",
+    };
+  }
 
   return verifySwapTransaction({
     transactionBase64: trimmedB64,
-    expectedTaker: inferredTaker,
-    slippageBps: 50,
-    allowGasless: numSigners > 1,
-    expectedFeePayer: feePayer,
+    expectedTaker: effectiveTaker,
+    slippageBps: effectiveSlippageBps,
+    allowGasless: effectiveAllowGasless,
+    expectedFeePayer: effectiveFeePayer,
     allowedSystemTransferRecipients:
       input.allowedSystemTransferRecipients ?? JITO_TIP_ACCOUNTS,
     maxAllowedTipLamports: input.maxAllowedTipLamports ?? JITO_MAX_TIP_LAMPORTS,

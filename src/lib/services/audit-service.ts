@@ -478,6 +478,7 @@ export async function runTokenAudit(
             );
       const lpDrainPct =
         liquidityEvents.supported &&
+        !liquidityEvents.truncated &&
         reserveUsd !== null &&
         reserveUsd >= 0 &&
         netRemovedUsd > 0

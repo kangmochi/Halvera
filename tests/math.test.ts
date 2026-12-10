@@ -1189,9 +1189,32 @@ describe("Stage 3 quick polish regressions (GAP-3, GAP-4, GAP-6, GAP-8, GAP-10)"
     expect(curveClosed.events[0]?.horizonStatus).toBe("realized");
     expect(curveClosed.realizedEventCount).toBe(1);
 
-    // GAP-10: overflow-safe median near Number.MAX_VALUE
+    // GAP-10 & R-L1: overflow-safe median for same-sign AND opposite-sign finite values
     const nearMax = Number.MAX_VALUE * 0.75;
     expect(computeMedian([nearMax, nearMax])).toBe(nearMax);
+    expect(computeMedian([-Number.MAX_VALUE, Number.MAX_VALUE])).toBe(0);
+
+    // R-H4: active candle with open=0 must return null (NEVER fall back to future close)
+    const zeroOpenCandle: OhlcvCandle = {
+      timestamp: barStart,
+      open: 0,
+      high: 2.0,
+      low: 0.5,
+      close: 2.0,
+      volume: 1000,
+    };
+    expect(findOhlcvCloseAt([zeroOpenCandle], barStart + 15)).toBeNull();
+
+    // R-H4: forward-tolerance lookup must return nextCandle.open (1.25), NEVER nextCandle.close (2.0)
+    const futureCandle: OhlcvCandle = {
+      timestamp: barStart + 60,
+      open: 1.25,
+      high: 2.0,
+      low: 1.0,
+      close: 2.0,
+      volume: 1000,
+    };
+    expect(findOhlcvCloseAt([futureCandle], barStart + 59)?.priceUsd).toBe(1.25);
   });
 
   it("GAP-6 & GAP-8: counts physical HTTP retries in CoinGeckoClient, exposes liquidity truncated flag, and flags >24h stale topHolders", async () => {

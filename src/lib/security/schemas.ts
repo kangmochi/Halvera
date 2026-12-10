@@ -142,7 +142,7 @@ export const swapExecuteBodySchema = z
     orderToken: z
       .string()
       .min(16, "orderToken is required")
-      .max(512, "orderToken too long")
+      .max(768, "orderToken too long")
       .refine(
         (val) => /^[A-Za-z0-9_.-]+$/.test(val),
         "Invalid orderToken format"

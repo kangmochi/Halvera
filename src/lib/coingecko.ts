@@ -717,7 +717,7 @@ export class CoinGeckoClient {
         safeFiniteNumber(attrs.amount_in_usd) ??
         safeFiniteNumber(attrs.volume_in_usd);
       const blockTimestamp = parseTimestampSec(attrs.block_timestamp);
-      const isRecent = blockTimestamp === null || blockTimestamp >= recentCutoffSec;
+      const isRecent = blockTimestamp !== null && blockTimestamp >= recentCutoffSec;
 
       if (kind.includes("remove") || kind.includes("withdraw") || kind.includes("burn")) {
         if (amountUsd !== null && amountUsd > 0) {
