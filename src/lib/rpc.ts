@@ -1,4 +1,7 @@
 import { normalizeSolanaMint } from "./presets";
+import { BASE58_ADDRESS_REGEX, BASE58_SIGNATURE_REGEX } from "./security/schemas";
+
+const RPC_TIMEOUT_MS = 4_000;
 
 function assertServerOnly(): void {
   if (typeof window !== "undefined") {
@@ -16,11 +19,17 @@ function getRpcUrl(): string {
 }
 
 /**
- * Strips query parameters (such as Helius ?api-key=...) before surfacing error text.
+ * Redacts full RPC URLs (both query-string keys and path-based tokens like Alchemy/QuickNode)
+ * before surfacing any error text.
  */
-function sanitizeRpcError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw.replace(/api-key=[^&\s"']+/gi, "api-key=[REDACTED]");
+export function sanitizeRpcError(err: unknown, rpcUrl?: string): string {
+  let raw = err instanceof Error ? err.message : String(err);
+  if (rpcUrl) {
+    raw = raw.split(rpcUrl).join("[REDACTED_RPC_URL]");
+  }
+  raw = raw.replace(/https?:\/\/[^\s"'<>]+/gi, "[REDACTED_RPC_URL]");
+  raw = raw.replace(/((?:api[-_]?key|key|token)=)[^&\s"']+/gi, "$1[REDACTED]");
+  return raw;
 }
 
 async function rpcCall<T>(
@@ -40,6 +49,7 @@ async function rpcCall<T>(
         params,
       }),
       cache: "no-store",
+      signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -55,7 +65,7 @@ async function rpcCall<T>(
     }
     return json.result as T;
   } catch (err) {
-    throw new Error(sanitizeRpcError(err));
+    throw new Error(sanitizeRpcError(err, url));
   }
 }
 
@@ -69,6 +79,9 @@ export async function fetchMintDecimalsFromRpc(
 ): Promise<number | null> {
   try {
     const normalized = normalizeSolanaMint(mint);
+    if (!BASE58_ADDRESS_REGEX.test(normalized)) {
+      return null;
+    }
     const result = await rpcCall<{
       value?: { decimals?: number };
     }>("getTokenSupply", [normalized], fetchImpl);
@@ -95,13 +108,17 @@ export async function fetchSignatureStatusFromRpc(
   fetchImpl: typeof fetch = fetch
 ): Promise<SignatureStatusSummary | null> {
   try {
+    const trimmed = signature.trim();
+    if (!BASE58_SIGNATURE_REGEX.test(trimmed)) {
+      return null;
+    }
     const result = await rpcCall<{
       value?: Array<{
         slot?: number;
         confirmationStatus?: string | null;
         err?: unknown;
       } | null>;
-    }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }], fetchImpl);
+    }>("getSignatureStatuses", [[trimmed], { searchTransactionHistory: true }], fetchImpl);
 
     const status = result?.value?.[0];
     if (!status) {

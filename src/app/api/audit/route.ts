@@ -26,7 +26,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const { searchParams } = request.nextUrl;
   const parsed = auditQuerySchema.safeParse({
     mint: searchParams.get("mint") ?? "",
-    horizon: searchParams.get("horizon") ?? undefined,
+    horizon: searchParams.get("horizon") || undefined,
   });
 
   if (!parsed.success) {
@@ -41,7 +41,6 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     return NextResponse.json(data, {
       status: 200,
       headers: {
-        ...rateHeaders,
         "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
       },
     });

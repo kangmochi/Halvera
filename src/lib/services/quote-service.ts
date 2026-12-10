@@ -1,6 +1,10 @@
 import { JupiterClient } from "../jupiter";
 import { type QuoteLadderPoint } from "../math/sizing";
-import { normalizeSolanaMint, USDC_MINT } from "../presets";
+import {
+  normalizeSolanaMint,
+  STANDARD_SIZE_LADDER_USD,
+  USDC_MINT,
+} from "../presets";
 import { globalCoalescer, TtlCache } from "../security/coalesce";
 
 export const QUOTE_CACHE_TTL_MS = 30_000;
@@ -39,10 +43,17 @@ export async function runQuoteCurve(
   const startedAt = performance.now();
   const normalizedMint = normalizeSolanaMint(mint);
   const roundedSize = Math.round(userSizeUsd * 100) / 100;
-  const cacheKey = `quote:${normalizedMint}:${roundedSize}:${slippageBps}`;
+  const isStandardSize = (STANDARD_SIZE_LADDER_USD as readonly number[]).includes(
+    roundedSize
+  );
+  const exactKey = `quote:${normalizedMint}:${roundedSize}:${slippageBps}`;
+  const standardKey = `quote:${normalizedMint}:standard:${slippageBps}`;
+  const coalesceKey = isStandardSize ? standardKey : exactKey;
 
   if (!options.bypassCache) {
-    const cached = quoteCurveCache.get(cacheKey);
+    const cached =
+      quoteCurveCache.get(exactKey) ??
+      (isStandardSize ? quoteCurveCache.get(standardKey) : null);
     if (cached && !cached.stale) {
       const durationMs = Math.max(
         0,
@@ -50,6 +61,7 @@ export async function runQuoteCurve(
       );
       return {
         ...cached.value,
+        userSizeUsd: roundedSize,
         meta: {
           ...cached.value.meta,
           jupiterCalls: 0,
@@ -62,7 +74,7 @@ export async function runQuoteCurve(
   }
 
   const { value: fresh, coalesced } = await globalCoalescer.run(
-    cacheKey,
+    coalesceKey,
     async (): Promise<QuoteCurveResponse> => {
       const batchStart = performance.now();
       const jup = new JupiterClient({ fetchImpl: options.fetchImpl });
@@ -97,11 +109,19 @@ export async function runQuoteCurve(
       };
 
       quoteCurveCache.set(
-        cacheKey,
+        exactKey,
         payload,
         QUOTE_CACHE_TTL_MS,
         QUOTE_CACHE_SWR_MS
       );
+      if (isStandardSize) {
+        quoteCurveCache.set(
+          standardKey,
+          payload,
+          QUOTE_CACHE_TTL_MS,
+          QUOTE_CACHE_SWR_MS
+        );
+      }
 
       return payload;
     }
@@ -109,6 +129,7 @@ export async function runQuoteCurve(
 
   return {
     ...fresh,
+    userSizeUsd: roundedSize,
     meta: {
       ...fresh.meta,
       coalesced,

@@ -9,9 +9,14 @@ import {
   STANDARD_SIZE_LADDER_USD,
   USDC_MINT,
 } from "./presets";
+import { isValidSolanaAddress } from "./security/schemas";
 
 export const JUPITER_SWAP_V2_BASE_URL = "https://api.jup.ag/swap/v2";
 export const MAX_QUOTE_CURVE_JUPITER_CALLS = 12;
+const UNSIGNED_INT_STRING_REGEX = /^\d+$/;
+const BASE58_SIGNATURE_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+const ORDER_FETCH_TIMEOUT_MS = 8_000;
+const EXECUTE_FETCH_TIMEOUT_MS = 20_000;
 
 function assertServerOnly(): void {
   if (typeof window !== "undefined") {
@@ -59,6 +64,7 @@ export interface JupiterOrderResponse {
   readonly router: string | null;
   readonly swapType: string | null;
   readonly gasless: boolean;
+  readonly signatureFeePayer: string | null;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
 }
@@ -78,18 +84,54 @@ export interface JupiterClientOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-function isNoRoutesResponse(status: number, body: Record<string, unknown> | null): boolean {
+function isNoRoutesResponse(
+  status: number,
+  body: Record<string, unknown> | null,
+  hasTaker: boolean
+): boolean {
   const errCode = String(body?.errorCode ?? body?.code ?? "").toUpperCase();
   const errMsg = String(body?.errorMessage ?? body?.error ?? "").toUpperCase();
-  return (
-    status === 400 ||
-    status === 404 ||
+  const matchesNoRouteText =
     errCode.includes("NO_ROUTE") ||
     errCode.includes("ROUTE_NOT_FOUND") ||
     errCode.includes("COULD_NOT_FIND_ANY_ROUTE") ||
     errMsg.includes("NO ROUTE") ||
-    errMsg.includes("COULD NOT FIND ANY ROUTE")
-  );
+    errMsg.includes("COULD NOT FIND ANY ROUTE");
+
+  if (status === 404 || matchesNoRouteText) {
+    return true;
+  }
+
+  // Only treat generic 400 as NO_ROUTES_FOUND on read-only quote ladder calls (no taker);
+  // when taker is supplied, preserve specific upstream 400 errors (e.g. insufficient funds).
+  if (status === 400 && !hasTaker) {
+    return true;
+  }
+
+  return false;
+}
+
+function isRetryableOrTransientError(err: unknown): boolean {
+  if (err instanceof JupiterApiError) {
+    return (
+      err.status === 401 ||
+      err.status === 403 ||
+      err.status === 429 ||
+      err.status >= 500
+    );
+  }
+  return err instanceof Error;
+}
+
+function parseNonZeroErrorCode(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 && trimmed !== "0" ? trimmed : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value) && value !== 0) {
+    return String(value);
+  }
+  return null;
 }
 
 /**
@@ -125,7 +167,6 @@ export class JupiterClient {
     taker?: string;
     maxRetries?: number;
   }): Promise<{ ok: true; order: JupiterOrderResponse } | { ok: false; errorCode: string; errorMessage: string }> {
-    this.callCount += 1;
     const qs = new URLSearchParams({
       inputMint: normalizeSolanaMint(params.inputMint),
       outputMint: normalizeSolanaMint(params.outputMint),
@@ -142,6 +183,7 @@ export class JupiterClient {
     let body: Record<string, unknown> | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      this.callCount += 1;
       res = await this.fetchImpl(url, {
         method: "GET",
         headers: {
@@ -149,6 +191,7 @@ export class JupiterClient {
           accept: "application/json",
         },
         cache: "no-store",
+        signal: AbortSignal.timeout(ORDER_FETCH_TIMEOUT_MS),
       });
 
       body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
@@ -176,12 +219,22 @@ export class JupiterClient {
     }
 
     if (!res.ok) {
-      if (isNoRoutesResponse(res.status, body)) {
+      if (isNoRoutesResponse(res.status, body, Boolean(params.taker))) {
         return {
           ok: false,
           errorCode: "NO_ROUTES_FOUND",
           errorMessage: String(
             body?.errorMessage ?? body?.error ?? "No routes found on Jupiter Swap V2"
+          ),
+        };
+      }
+      if (res.status === 400 && params.taker) {
+        return {
+          ok: false,
+          errorCode:
+            parseNonZeroErrorCode(body?.errorCode ?? body?.code) ?? "ORDER_REJECTED",
+          errorMessage: String(
+            body?.errorMessage ?? body?.error ?? "Jupiter rejected swap order request"
           ),
         };
       }
@@ -200,36 +253,64 @@ export class JupiterClient {
       };
     }
 
-    const inAmount = typeof body.inAmount === "string" ? body.inAmount : null;
-    const outAmount = typeof body.outAmount === "string" ? body.outAmount : null;
+    const inAmount = typeof body.inAmount === "string" ? body.inAmount.trim() : null;
+    const outAmount = typeof body.outAmount === "string" ? body.outAmount.trim() : null;
+    const parsedIn =
+      inAmount && UNSIGNED_INT_STRING_REGEX.test(inAmount) ? BigInt(inAmount) : null;
+    const parsedOut =
+      outAmount && UNSIGNED_INT_STRING_REGEX.test(outAmount) ? BigInt(outAmount) : null;
 
-    if (!inAmount || !outAmount || BigInt(outAmount) <= 0n) {
+    if (
+      !inAmount ||
+      !outAmount ||
+      parsedIn === null ||
+      parsedIn <= 0n ||
+      parsedOut === null ||
+      parsedOut <= 0n
+    ) {
       return {
         ok: false,
-        errorCode: String(body.errorCode ?? "NO_ROUTES_FOUND"),
+        errorCode: parseNonZeroErrorCode(body.errorCode ?? body.code) ?? "NO_ROUTES_FOUND",
         errorMessage: String(
-          body.errorMessage ?? body.error ?? "Jupiter returned zero or missing outAmount"
+          body.errorMessage ?? body.error ?? "Jupiter returned zero or invalid inAmount/outAmount"
         ),
       };
     }
+
+    const rawInputMint =
+      typeof body.inputMint === "string" && body.inputMint.trim().length > 0
+        ? body.inputMint.trim()
+        : null;
+    const rawOutputMint =
+      typeof body.outputMint === "string" && body.outputMint.trim().length > 0
+        ? body.outputMint.trim()
+        : null;
+
+    if (!rawInputMint || !rawOutputMint) {
+      return {
+        ok: false,
+        errorCode: "ORDER_QUOTE_MISMATCH",
+        errorMessage: "Jupiter /order response is missing inputMint or outputMint.",
+      };
+    }
+
+    const rawSignatureFeePayer =
+      typeof body.signatureFeePayer === "string" &&
+      isValidSolanaAddress(body.signatureFeePayer.trim())
+        ? body.signatureFeePayer.trim()
+        : null;
 
     return {
       ok: true,
       order: {
         requestId: typeof body.requestId === "string" ? body.requestId : null,
-        inputMint:
-          typeof body.inputMint === "string"
-            ? body.inputMint
-            : normalizeSolanaMint(params.inputMint),
-        outputMint:
-          typeof body.outputMint === "string"
-            ? body.outputMint
-            : normalizeSolanaMint(params.outputMint),
+        inputMint: rawInputMint,
+        outputMint: rawOutputMint,
         inAmount,
         outAmount,
         otherAmountThreshold:
           typeof body.otherAmountThreshold === "string"
-            ? body.otherAmountThreshold
+            ? body.otherAmountThreshold.trim()
             : null,
         slippageBps: safeFiniteNumber(body.slippageBps),
         priceImpactPct: safeFiniteNumber(body.priceImpactPct),
@@ -243,8 +324,12 @@ export class JupiterClient {
         router: typeof body.router === "string" ? body.router : null,
         swapType: typeof body.swapType === "string" ? body.swapType : null,
         gasless: Boolean(body.gasless),
-        errorCode: typeof body.errorCode === "string" ? body.errorCode : null,
-        errorMessage: typeof body.errorMessage === "string" ? body.errorMessage : null,
+        signatureFeePayer: rawSignatureFeePayer,
+        errorCode: parseNonZeroErrorCode(body.errorCode),
+        errorMessage:
+          typeof body.errorMessage === "string" && body.errorMessage.trim().length > 0
+            ? body.errorMessage.trim()
+            : null,
       },
     };
   }
@@ -288,13 +373,16 @@ export class JupiterClient {
           });
           return { sizeUsd, inAmountUsdc, buyRes };
         } catch (err) {
+          if (isRetryableOrTransientError(err)) {
+            throw err;
+          }
           return {
             sizeUsd,
             inAmountUsdc,
             buyRes: {
               ok: false as const,
-              errorCode: err instanceof JupiterApiError ? err.code : "NO_ROUTES_FOUND",
-              errorMessage: err instanceof Error ? err.message : "Buy quote failed",
+              errorCode: "NO_ROUTES_FOUND",
+              errorMessage: "Buy quote failed",
             },
           };
         }
@@ -355,6 +443,9 @@ export class JupiterClient {
             errorCode: null,
           };
         } catch (err) {
+          if (isRetryableOrTransientError(err)) {
+            throw err;
+          }
           return {
             sizeUsd: leg1.sizeUsd,
             routable: false,
@@ -362,7 +453,7 @@ export class JupiterClient {
             inAmountUsdc: leg1.inAmountUsdc.toString(),
             outAmountToken,
             buyPriceImpactPct: leg1.buyRes.order.priceImpactPct,
-            errorCode: err instanceof JupiterApiError ? err.code : "NO_ROUTES_FOUND",
+            errorCode: "NO_ROUTES_FOUND",
           };
         }
       })
@@ -395,6 +486,7 @@ export class JupiterClient {
         signedTransaction: params.signedTransaction,
       }),
       cache: "no-store",
+      signal: AbortSignal.timeout(EXECUTE_FETCH_TIMEOUT_MS),
     });
 
     const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
@@ -406,10 +498,9 @@ export class JupiterClient {
       );
     }
 
-    const signature =
-      typeof body?.signature === "string" && body.signature.length > 0
-        ? body.signature
-        : null;
+    const rawSig =
+      typeof body?.signature === "string" ? body.signature.trim() : "";
+    const signature = BASE58_SIGNATURE_REGEX.test(rawSig) ? rawSig : null;
 
     return {
       status: typeof body?.status === "string" ? body.status : "Unknown",

@@ -1,6 +1,18 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Droplets, ShieldAlert, ShieldCheck, Users } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Droplets,
+  ExternalLink,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+} from "lucide-react";
+import {
+  COINGECKO_ATTRIBUTION_TEXT,
+  COINGECKO_ATTRIBUTION_URL,
+} from "@/lib/presets";
 import type { AuditResponse } from "@/lib/services/audit-service";
 
 interface RiskStripProps {
@@ -20,6 +32,7 @@ function formatPriceUsd(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   if (value >= 1) return `$${value.toFixed(4)}`;
   if (value >= 0.01) return `$${value.toFixed(5)}`;
+  if (value > 0 && value < 1e-5) return `$${value.toExponential(3)}`;
   return `$${value.toFixed(7)}`;
 }
 
@@ -73,11 +86,19 @@ export function RiskStrip({ audit, loading }: RiskStripProps) {
           <span className="font-mono text-sm font-semibold text-slate-100 tabular-nums">
             {token.gtScore !== null ? `${token.gtScore.toFixed(1)}` : "N/A"}
           </span>
-          <span className="font-mono text-[10px] text-slate-500">
-            {token.gtScoreDetails?.pool !== null && token.gtScoreDetails?.pool !== undefined
-              ? `Pool ${Math.round(token.gtScoreDetails.pool)}`
-              : "CoinGecko API"}
-          </span>
+          <a
+            href={COINGECKO_ATTRIBUTION_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-400 hover:text-emerald-300"
+          >
+            <span>
+              {token.gtScoreDetails?.pool !== null && token.gtScoreDetails?.pool !== undefined
+                ? `Pool ${Math.round(token.gtScoreDetails.pool)} · ${COINGECKO_ATTRIBUTION_TEXT}`
+                : COINGECKO_ATTRIBUTION_TEXT}
+            </span>
+            <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+          </a>
         </div>
       </div>
 
@@ -85,7 +106,7 @@ export function RiskStrip({ audit, loading }: RiskStripProps) {
       <div className="flex flex-col justify-between rounded border border-slate-800/70 bg-[#0f1621] px-3 py-2">
         <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400">
           <span>Mint / Freeze Auth</span>
-          {token.freezeAuthorityActive || token.mintAuthorityActive ? (
+          {token.freezeAuthorityActive !== false || token.mintAuthorityActive !== false ? (
             <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
           ) : (
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
@@ -94,22 +115,34 @@ export function RiskStrip({ audit, loading }: RiskStripProps) {
         <div className="mt-1 flex items-center gap-2 font-mono text-[11px]">
           <span
             className={
-              token.mintAuthorityActive
+              token.mintAuthorityActive === true || token.mintAuthorityActive === null
                 ? "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300"
                 : "text-emerald-400"
             }
           >
-            MINT: {token.mintAuthorityActive ? "ACTIVE" : "REVOKED"}
+            MINT:{" "}
+            {token.mintAuthorityActive === true
+              ? "ACTIVE"
+              : token.mintAuthorityActive === null
+                ? "UNKNOWN"
+                : "REVOKED"}
           </span>
           <span className="text-slate-600">/</span>
           <span
             className={
-              token.freezeAuthorityActive
+              token.freezeAuthorityActive === true
                 ? "rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300"
-                : "text-emerald-400"
+                : token.freezeAuthorityActive === null
+                  ? "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300"
+                  : "text-emerald-400"
             }
           >
-            FRZ: {token.freezeAuthorityActive ? "ACTIVE" : "REVOKED"}
+            FRZ:{" "}
+            {token.freezeAuthorityActive === true
+              ? "ACTIVE"
+              : token.freezeAuthorityActive === null
+                ? "UNKNOWN"
+                : "REVOKED"}
           </span>
         </div>
       </div>

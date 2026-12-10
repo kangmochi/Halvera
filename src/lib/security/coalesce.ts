@@ -3,6 +3,16 @@ export interface CoalesceResult<T> {
   readonly coalesced: boolean;
 }
 
+export class CoalescerCapacityError extends Error {
+  readonly maxInFlight: number;
+
+  constructor(maxInFlight: number) {
+    super(`In-flight coalescer capacity exceeded (${maxInFlight} concurrent keys max)`);
+    this.name = "CoalescerCapacityError";
+    this.maxInFlight = maxInFlight;
+  }
+}
+
 /**
  * In-flight promise deduplicator (Map<string, Promise<T>>).
  * Ensures N simultaneous cold requests for the same key execute exactly 1 upstream batch
@@ -10,12 +20,24 @@ export interface CoalesceResult<T> {
  */
 export class InFlightCoalescer {
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly maxInFlight: number;
+
+  constructor(maxInFlight = 256) {
+    if (!Number.isInteger(maxInFlight) || maxInFlight <= 0) {
+      throw new Error("InFlightCoalescer maxInFlight must be a positive integer");
+    }
+    this.maxInFlight = maxInFlight;
+  }
 
   async run<T>(key: string, factory: () => Promise<T>): Promise<CoalesceResult<T>> {
     const existing = this.inFlight.get(key) as Promise<T> | undefined;
     if (existing) {
       const value = await existing;
       return { value, coalesced: true };
+    }
+
+    if (this.inFlight.size >= this.maxInFlight) {
+      throw new CoalescerCapacityError(this.maxInFlight);
     }
 
     const promise = Promise.resolve().then(factory);
@@ -64,6 +86,9 @@ export class TtlCache<T> {
       return null;
     }
     if (nowMs <= entry.expiresAtMs) {
+      // Promote fresh hit to MRU tail for true O(1) LRU behavior
+      this.store.delete(key);
+      this.store.set(key, entry);
       return { value: entry.value, stale: false };
     }
     if (nowMs <= entry.staleUntilMs) {
@@ -74,12 +99,33 @@ export class TtlCache<T> {
   }
 
   set(key: string, value: T, ttlMs: number, staleWhileRevalidateMs = 0, nowMs = Date.now()): void {
-    if (!this.store.has(key) && this.store.size >= this.maxEntries) {
-      const oldestKey = this.store.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.store.delete(oldestKey);
+    // Always delete first so re-writes of existing/stale keys move to the MRU tail
+    this.store.delete(key);
+
+    if (this.store.size >= this.maxEntries) {
+      // Sweep entries past staleUntilMs first
+      for (const [k, entry] of this.store) {
+        if (nowMs > entry.staleUntilMs) {
+          this.store.delete(k);
+        }
+      }
+      // Next sweep stale entries past expiresAtMs before evicting fresh hot entries
+      if (this.store.size >= this.maxEntries) {
+        for (const [k, entry] of this.store) {
+          if (nowMs > entry.expiresAtMs) {
+            this.store.delete(k);
+          }
+        }
+      }
+      // Finally evict LRU entry if still at capacity
+      if (this.store.size >= this.maxEntries) {
+        const oldestKey = this.store.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.store.delete(oldestKey);
+        }
       }
     }
+
     this.store.set(key, {
       value,
       expiresAtMs: nowMs + ttlMs,

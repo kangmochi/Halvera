@@ -76,6 +76,7 @@ export type RiskFlagCode =
   | "NO_ROUTES_FOUND"
   | "FREEZE_AUTHORITY_ACTIVE"
   | "MINT_AUTHORITY_ACTIVE"
+  | "UNKNOWN_AUTHORITY"
   | "LP_DRAIN_EVENT"
   | "HIGH_HOLDER_CONCENTRATION"
   | "THIN_MARGIN"
@@ -88,8 +89,8 @@ export type RiskFlagCode =
   | "OHLCV_FALLBACK_USED";
 
 export interface TokenRiskAssessment {
-  readonly mintAuthorityActive: boolean;
-  readonly freezeAuthorityActive: boolean;
+  readonly mintAuthorityActive: boolean | null;
+  readonly freezeAuthorityActive: boolean | null;
   readonly recentLpDrainDetected: boolean;
   readonly lpDrainPct?: number | null;
   readonly top10HolderPct?: number | null;
@@ -126,7 +127,7 @@ export function evaluateTokenRisk(risk?: TokenRiskAssessment): EvaluatedTokenRis
   const flags: RiskFlagCode[] = [];
   const reasons: string[] = [];
 
-  if (risk.freezeAuthorityActive) {
+  if (risk.freezeAuthorityActive === true) {
     hasCriticalRisk = true;
     flags.push("FREEZE_AUTHORITY_ACTIVE");
     reasons.push("Token freeze authority is still active.");
@@ -152,10 +153,16 @@ export function evaluateTokenRisk(risk?: TokenRiskAssessment): EvaluatedTokenRis
     );
   }
 
-  if (risk.mintAuthorityActive) {
+  if (risk.mintAuthorityActive === true) {
     hasElevatedRisk = true;
     flags.push("MINT_AUTHORITY_ACTIVE");
     reasons.push("Token mint authority is active (supply can be inflated).");
+  }
+
+  if (risk.freezeAuthorityActive === null || risk.mintAuthorityActive === null) {
+    hasElevatedRisk = true;
+    flags.push("UNKNOWN_AUTHORITY");
+    reasons.push("Freeze/mint authority telemetry is unavailable (UNKNOWN).");
   }
 
   if (

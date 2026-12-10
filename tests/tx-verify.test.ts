@@ -4,17 +4,43 @@ import {
   appendTransactionMessageInstruction,
   compileTransaction,
   createTransactionMessage,
+  getBase64Decoder,
   getBase64EncodedWireTransaction,
+  getBase64Encoder,
+  getTransactionDecoder,
+  getTransactionEncoder,
   setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
   type Instruction,
 } from "@solana/kit";
-import { describe, expect, it } from "vitest";
+import { NextRequest } from "next/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { POST as postSwapExecute } from "../src/app/api/swap/execute/route";
+import { POST as postSwapOrder } from "../src/app/api/swap/order/route";
+import { JupiterApiError, JupiterClient } from "../src/lib/jupiter";
+import { HALVERA_DISCLAIMER, USDC_MINT } from "../src/lib/presets";
 import {
+  resetOrderTokenReplayCache,
+  signOrderToken,
+  verifyAndConsumeOrderToken,
+} from "../src/lib/security/order-token";
+import {
+  swapExecuteRateLimiter,
+  swapOrderRateLimiter,
+} from "../src/lib/security/rate-limit";
+import {
+  JITO_MAX_TIP_LAMPORTS,
+  JITO_TIP_ACCOUNTS,
+  JUPITER_ORDER_ENGINE_PROGRAM_ID,
+  LIGHTHOUSE_PROGRAM_ID,
+  SPL_TOKEN_2022_PROGRAM_ID,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
+  verifySignedSwapTransaction,
   verifySwapTransaction,
 } from "../src/lib/security/tx-verify";
+import { auditResponseCache } from "../src/lib/services/audit-service";
+import { quoteCurveCache } from "../src/lib/services/quote-service";
 
 const TAKER = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm";
 const ATTACKER = "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr";
@@ -285,4 +311,924 @@ describe("verifySwapTransaction — Solana VersionedTransaction security verifie
     });
     expect(garbage.ok).toBe(false);
   });
+
+  it("blocks unverified custom top-level programIds (CPI drain vector) and 0-router transactions", () => {
+    const rogueProgram = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
+    const rogueIx: Instruction = {
+      programAddress: address(rogueProgram),
+      accounts: [{ address: address(TAKER), role: AccountRole.WRITABLE_SIGNER }],
+      data: new Uint8Array([1, 2, 3, 4]),
+    };
+
+    const rogueTx = buildWireTransaction(0, TAKER, [
+      makeJupiterSwapIx(TAKER),
+      rogueIx,
+    ]);
+    const rogueRes = verifySwapTransaction({
+      transactionBase64: rogueTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(rogueRes.ok).toBe(false);
+    if (!rogueRes.ok) expect(rogueRes.code).toBe("UNEXPECTED_PROGRAM_ID");
+
+    const noRouterTx = buildWireTransaction(0, TAKER, [makeComputeBudgetIx()]);
+    const noRouterRes = verifySwapTransaction({
+      transactionBase64: noRouterTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(noRouterRes.ok).toBe(false);
+    if (!noRouterRes.ok) {
+      expect(noRouterRes.code).toBe("MISSING_SWAP_ROUTER_INSTRUCTION");
+    }
+
+    // Evaluation-order check: a 1-ix malicious SystemProgram.transfer without a router
+    // still reports UNEXPECTED_SYSTEM_TRANSFER rather than MISSING_SWAP_ROUTER_INSTRUCTION
+    const drainOnlyTx = buildWireTransaction(0, TAKER, [
+      {
+        programAddress: address(SYSTEM_PROGRAM_ID),
+        accounts: [
+          { address: address(TAKER), role: AccountRole.WRITABLE_SIGNER },
+          { address: address(ATTACKER), role: AccountRole.WRITABLE },
+        ],
+        data: encodeSystemTransferData(1_000_000_000n),
+      },
+    ]);
+    const drainOnlyRes = verifySwapTransaction({
+      transactionBase64: drainOnlyTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(drainOnlyRes.ok).toBe(false);
+    if (!drainOnlyRes.ok) {
+      expect(drainOnlyRes.code).toBe("UNEXPECTED_SYSTEM_TRANSFER");
+    }
+  });
+
+  it("allows Phantom/Backpack Lighthouse guard instructions alongside Jupiter V6", () => {
+    const lighthouseIx: Instruction = {
+      programAddress: address(LIGHTHOUSE_PROGRAM_ID),
+      accounts: [{ address: address(TAKER), role: AccountRole.READONLY }],
+      data: new Uint8Array([1, 0, 0, 0]),
+    };
+    const tx = buildWireTransaction(0, TAKER, [
+      makeComputeBudgetIx(),
+      makeJupiterSwapIx(TAKER),
+      lighthouseIx,
+    ]);
+    const res = verifySwapTransaction({
+      transactionBase64: tx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(res.ok).toBe(true);
+  });
+
+  it("blocks SystemProgram CreateAccount, CreateAccountWithSeed, AdvanceNonce, WithdrawNonce, AssignWithSeed (base=taker), and cumulative multi-tip split", () => {
+    const makeSysIx = (disc: number, accounts: Instruction["accounts"], len = 12): Instruction => {
+      const data = new Uint8Array(len);
+      new DataView(data.buffer).setUint32(0, disc, true);
+      return {
+        programAddress: address(SYSTEM_PROGRAM_ID),
+        accounts,
+        data,
+      };
+    };
+
+    const seededAccount = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
+    const cases: Array<{ ix: Instruction; expectedCode: string }> = [
+      {
+        ix: makeSysIx(
+          0,
+          [
+            { address: address(TAKER), role: AccountRole.WRITABLE_SIGNER },
+            { address: address(ATTACKER), role: AccountRole.WRITABLE_SIGNER },
+          ],
+          52
+        ),
+        expectedCode: "UNEXPECTED_SYSTEM_TRANSFER",
+      },
+      {
+        ix: makeSysIx(
+          3,
+          [
+            { address: address(TAKER), role: AccountRole.WRITABLE_SIGNER },
+            { address: address(seededAccount), role: AccountRole.WRITABLE },
+            { address: address(TAKER), role: AccountRole.READONLY_SIGNER },
+          ],
+          52
+        ),
+        expectedCode: "UNEXPECTED_SYSTEM_TRANSFER",
+      },
+      {
+        ix: makeSysIx(
+          4,
+          [{ address: address(seededAccount), role: AccountRole.WRITABLE }],
+          4
+        ),
+        expectedCode: "DANGEROUS_SYSTEM_INSTRUCTION",
+      },
+      {
+        ix: makeSysIx(
+          5,
+          [
+            { address: address(seededAccount), role: AccountRole.WRITABLE },
+            { address: address(ATTACKER), role: AccountRole.WRITABLE },
+          ],
+          12
+        ),
+        expectedCode: "UNEXPECTED_SYSTEM_TRANSFER",
+      },
+      {
+        // AssignWithSeed: seededAccount at index 0, base signer (TAKER) at index 1
+        ix: makeSysIx(
+          10,
+          [
+            { address: address(seededAccount), role: AccountRole.WRITABLE },
+            { address: address(TAKER), role: AccountRole.READONLY_SIGNER },
+          ],
+          40
+        ),
+        expectedCode: "DANGEROUS_ACCOUNT_ASSIGN",
+      },
+    ];
+
+    for (const c of cases) {
+      const tx = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER), c.ix]);
+      const res = verifySwapTransaction({
+        transactionBase64: tx,
+        expectedTaker: TAKER,
+        slippageBps: 50,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.code).toBe(c.expectedCode);
+    }
+
+    // Multi-tip split exceeding cumulative cap (2 * 1_500_000n > 2_000_000n)
+    const jitoTip = JITO_TIP_ACCOUNTS[0]!;
+    const tipIx: Instruction = {
+      programAddress: address(SYSTEM_PROGRAM_ID),
+      accounts: [
+        { address: address(TAKER), role: AccountRole.WRITABLE_SIGNER },
+        { address: address(jitoTip), role: AccountRole.WRITABLE },
+      ],
+      data: encodeSystemTransferData(1_500_000n),
+    };
+    const splitTipTx = buildWireTransaction(0, TAKER, [
+      makeJupiterSwapIx(TAKER),
+      tipIx,
+      tipIx,
+    ]);
+    const splitRes = verifySwapTransaction({
+      transactionBase64: splitTipTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+      allowedSystemTransferRecipients: JITO_TIP_ACCOUNTS,
+      maxAllowedTipLamports: JITO_MAX_TIP_LAMPORTS,
+    });
+    expect(splitRes.ok).toBe(false);
+    if (!splitRes.ok) expect(splitRes.code).toBe("UNEXPECTED_SYSTEM_TRANSFER");
+
+    // Single official Jito tip within ceiling passes
+    const validTipTx = buildWireTransaction(0, TAKER, [
+      makeJupiterSwapIx(TAKER),
+      tipIx,
+    ]);
+    expect(
+      verifySwapTransaction({
+        transactionBase64: validTipTx,
+        expectedTaker: TAKER,
+        slippageBps: 50,
+        allowedSystemTransferRecipients: JITO_TIP_ACCOUNTS,
+        maxAllowedTipLamports: JITO_MAX_TIP_LAMPORTS,
+      }).ok
+    ).toBe(true);
+  });
+
+  it("blocks top-level SPL Token & Token-2022 Transfer/Approve/CloseAccount(third-party) while allowing CloseAccount back to taker", () => {
+    const tokenAccount = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
+    const destAccount = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+
+    for (const [program, disc] of [
+      [SPL_TOKEN_PROGRAM_ID, 3], // Transfer
+      [SPL_TOKEN_PROGRAM_ID, 4], // Approve
+      [SPL_TOKEN_PROGRAM_ID, 8], // Burn
+      [SPL_TOKEN_2022_PROGRAM_ID, 12], // TransferChecked
+      [SPL_TOKEN_2022_PROGRAM_ID, 13], // ApproveChecked
+      [SPL_TOKEN_2022_PROGRAM_ID, 28], // Token-2022 CpiGuard extension
+    ] as const) {
+      const ix: Instruction = {
+        programAddress: address(program),
+        accounts: [
+          { address: address(tokenAccount), role: AccountRole.WRITABLE },
+          { address: address(destAccount), role: AccountRole.WRITABLE },
+          { address: address(TAKER), role: AccountRole.READONLY_SIGNER },
+        ],
+        data: new Uint8Array([disc, 1, 0, 0, 0, 0, 0, 0, 0]),
+      };
+      const tx = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER), ix]);
+      const res = verifySwapTransaction({
+        transactionBase64: tx,
+        expectedTaker: TAKER,
+        slippageBps: 50,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.code).toBe("UNEXPECTED_TOKEN_INSTRUCTION");
+    }
+
+    // CloseAccount sending rent to ATTACKER is blocked
+    const badCloseTx = buildWireTransaction(0, TAKER, [
+      makeJupiterSwapIx(TAKER),
+      {
+        programAddress: address(SPL_TOKEN_PROGRAM_ID),
+        accounts: [
+          { address: address(tokenAccount), role: AccountRole.WRITABLE },
+          { address: address(ATTACKER), role: AccountRole.WRITABLE },
+          { address: address(TAKER), role: AccountRole.READONLY_SIGNER },
+        ],
+        data: new Uint8Array([9]),
+      },
+    ]);
+    const badCloseRes = verifySwapTransaction({
+      transactionBase64: badCloseTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(badCloseRes.ok).toBe(false);
+    if (!badCloseRes.ok) expect(badCloseRes.code).toBe("UNEXPECTED_TOKEN_CLOSE_ACCOUNT");
+
+    // CloseAccount returning WSOL rent back to TAKER is allowed
+    const safeCloseTx = buildWireTransaction(0, TAKER, [
+      makeJupiterSwapIx(TAKER),
+      {
+        programAddress: address(SPL_TOKEN_PROGRAM_ID),
+        accounts: [
+          { address: address(tokenAccount), role: AccountRole.WRITABLE },
+          { address: address(TAKER), role: AccountRole.WRITABLE },
+          { address: address(TAKER), role: AccountRole.READONLY_SIGNER },
+        ],
+        data: new Uint8Array([9]),
+      },
+    ]);
+    expect(
+      verifySwapTransaction({
+        transactionBase64: safeCloseTx,
+        expectedTaker: TAKER,
+        slippageBps: 50,
+      }).ok
+    ).toBe(true);
+  });
+
+  it("blocks excessive ComputeBudget priority fees, quotedSlippageBps > slippageBps, and trailing wire bytes", () => {
+    const cuLimitData = new Uint8Array(5);
+    cuLimitData[0] = 2;
+    new DataView(cuLimitData.buffer).setUint32(1, 1_400_000, true);
+
+    const cuPriceData = new Uint8Array(9);
+    cuPriceData[0] = 3;
+    new DataView(cuPriceData.buffer).setBigUint64(1, 100_000_000n, true); // 0.14 SOL priority fee!
+
+    const feeBurnTx = buildWireTransaction(0, TAKER, [
+      { programAddress: address(COMPUTE_BUDGET_PROGRAM), accounts: [], data: cuLimitData },
+      { programAddress: address(COMPUTE_BUDGET_PROGRAM), accounts: [], data: cuPriceData },
+      makeJupiterSwapIx(TAKER),
+    ]);
+    const feeBurnRes = verifySwapTransaction({
+      transactionBase64: feeBurnTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(feeBurnRes.ok).toBe(false);
+    if (!feeBurnRes.ok) expect(feeBurnRes.code).toBe("EXCESSIVE_PRIORITY_FEE");
+
+    // quotedSlippageBps > requested slippageBps (even if <= 500) must fail
+    const cleanTx = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER)]);
+    const overQuoted = verifySwapTransaction({
+      transactionBase64: cleanTx,
+      expectedTaker: TAKER,
+      slippageBps: 25,
+      quotedSlippageBps: 200,
+    });
+    expect(overQuoted.ok).toBe(false);
+    if (!overQuoted.ok) expect(overQuoted.code).toBe("INVALID_SLIPPAGE_BPS");
+
+    // Trailing unparsed bytes on wire transaction must fail
+    const raw = Uint8Array.from(getBase64Encoder().encode(cleanTx));
+    const padded = new Uint8Array(raw.length + 4);
+    padded.set(raw);
+    padded.set([0xde, 0xad, 0xbe, 0xef], raw.length);
+    const paddedB64 = String(getBase64Decoder().decode(padded));
+    const trailingRes = verifySwapTransaction({
+      transactionBase64: paddedB64,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+    });
+    expect(trailingRes.ok).toBe(false);
+    if (!trailingRes.ok) expect(trailingRes.code).toBe("TRANSACTION_DECODE_FAILED");
+  });
+
+  it("supports verified gasless JupiterZ RFQ transactions (relayer feePayer + taker co-signer) and rejects non-signer taker", () => {
+    const relayer = ATTACKER;
+    const jupZFillIx: Instruction = {
+      programAddress: address(JUPITER_ORDER_ENGINE_PROGRAM_ID),
+      accounts: [
+        { address: address(relayer), role: AccountRole.WRITABLE_SIGNER },
+        { address: address(TAKER), role: AccountRole.WRITABLE_SIGNER },
+      ],
+      data: new Uint8Array([1, 2, 3, 4]),
+    };
+
+    const gaslessTx = buildWireTransaction(0, relayer, [jupZFillIx]);
+
+    // Default strict mode rejects relayer !== taker
+    expect(
+      verifySwapTransaction({
+        transactionBase64: gaslessTx,
+        expectedTaker: TAKER,
+        slippageBps: 50,
+      }).ok
+    ).toBe(false);
+
+    // Explicit gasless mode with matching signatureFeePayer & taker co-signer passes
+    const gaslessOk = verifySwapTransaction({
+      transactionBase64: gaslessTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+      allowGasless: true,
+      expectedFeePayer: relayer,
+    });
+    expect(gaslessOk.ok).toBe(true);
+    if (gaslessOk.ok) {
+      expect(gaslessOk.summary.feePayer).toBe(relayer);
+      expect(gaslessOk.summary.numSignerAccounts).toBe(2);
+    }
+
+    // Gasless tx where expectedTaker is NOT a signer is rejected
+    const missingTakerTx = buildWireTransaction(0, relayer, [
+      {
+        programAddress: address(JUPITER_ORDER_ENGINE_PROGRAM_ID),
+        accounts: [{ address: address(relayer), role: AccountRole.WRITABLE_SIGNER }],
+        data: new Uint8Array([1, 2, 3, 4]),
+      },
+    ]);
+    const missingTakerRes = verifySwapTransaction({
+      transactionBase64: missingTakerTx,
+      expectedTaker: TAKER,
+      slippageBps: 50,
+      allowGasless: true,
+      expectedFeePayer: relayer,
+    });
+    expect(missingTakerRes.ok).toBe(false);
+    if (!missingTakerRes.ok) expect(missingTakerRes.code).toBe("TAKER_NOT_A_SIGNER");
+  });
+
+  it("verifySignedSwapTransaction rejects unsigned transactions and accepts validly signed transactions", () => {
+    const unsignedB64 = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER)]);
+    const unsignedRes = verifySignedSwapTransaction({
+      signedTransactionBase64: unsignedB64,
+    });
+    expect(unsignedRes.ok).toBe(false);
+    if (!unsignedRes.ok) expect(unsignedRes.code).toBe("MISSING_SIGNATURE");
+
+    // Populate a non-zero 64-byte signature for TAKER
+    const decoded = getTransactionDecoder().decode(
+      getBase64Encoder().encode(unsignedB64)
+    );
+    const fakeSig = new Uint8Array(64).fill(7);
+    const signedWire = getTransactionEncoder().encode({
+      ...decoded,
+      signatures: {
+        ...decoded.signatures,
+        [address(TAKER)]: fakeSig,
+      } as typeof decoded.signatures,
+    });
+    const signedB64 = String(getBase64Decoder().decode(signedWire));
+    const signedRes = verifySignedSwapTransaction({
+      signedTransactionBase64: signedB64,
+    });
+    expect(signedRes.ok).toBe(true);
+  });
+});
+
+describe("Swap Routes & JupiterClient Hardening Regressions", () => {
+  beforeEach(() => {
+    swapOrderRateLimiter.reset();
+    swapExecuteRateLimiter.reset();
+    auditResponseCache.clear();
+    quoteCurveCache.clear();
+    resetOrderTokenReplayCache();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rejects USDC self-swap (400) and >4KB bodies (413) on /api/swap/order with 0 upstream calls", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const selfSwapRes = await postSwapOrder(
+      new NextRequest("http://localhost:3000/api/swap/order", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": "198.51.100.81",
+        },
+        body: JSON.stringify({
+          mint: USDC_MINT,
+          taker: TAKER,
+          sizeUsd: 10,
+          delaySec: 15,
+          horizon: "1h",
+          slippageBps: 50,
+        }),
+      })
+    );
+    expect(selfSwapRes.status).toBe(400);
+
+    const hugeRes = await postSwapOrder(
+      new NextRequest("http://localhost:3000/api/swap/order", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": "198.51.100.82",
+        },
+        body: JSON.stringify({ pad: "a".repeat(5_000) }),
+      })
+    );
+    expect(hugeRes.status).toBe(413);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("rejects unsigned tx (422, 0 upstream calls) and turns HTTP 200 status=Failed into 422 on /api/swap/execute", async () => {
+    const unsignedB64 = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER)]);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    process.env.JUPITER_API_KEY = process.env.JUPITER_API_KEY || "test-key";
+    const unsignedOrderToken = signOrderToken({
+      requestId: "req-unsigned-1",
+      taker: TAKER,
+    });
+    const unsignedRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": "198.51.100.83",
+        },
+        body: JSON.stringify({
+          requestId: "req-unsigned-1",
+          signedTransaction: unsignedB64,
+          orderToken: unsignedOrderToken,
+        }),
+      })
+    );
+    expect(unsignedRes.status).toBe(422);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // Validly signed tx where Jupiter returns HTTP 200 { status: "Failed", error: "Slippage" }
+    const decoded = getTransactionDecoder().decode(
+      getBase64Encoder().encode(unsignedB64)
+    );
+    const signedWire = getTransactionEncoder().encode({
+      ...decoded,
+      signatures: {
+        ...decoded.signatures,
+        [address(TAKER)]: new Uint8Array(64).fill(9),
+      } as typeof decoded.signatures,
+    });
+    const signedB64 = String(getBase64Decoder().decode(signedWire));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            status: "Failed",
+            signature: "5".repeat(88),
+            error: "SlippageToleranceExceeded",
+            code: 6001,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+
+    const failedOrderToken = signOrderToken({
+      requestId: "req-failed-1",
+      taker: TAKER,
+    });
+    const failedRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": "198.51.100.84",
+        },
+        body: JSON.stringify({
+          requestId: "req-failed-1",
+          signedTransaction: signedB64,
+          orderToken: failedOrderToken,
+        }),
+      })
+    );
+    expect(failedRes.status).toBe(422);
+    const failedBody = (await failedRes.json()) as { code: string; solscanUrl: string | null };
+    expect(failedBody.code).toBe("SWAP_EXECUTION_FAILED");
+    expect(failedBody.solscanUrl).toBe(`https://solscan.io/tx/${"5".repeat(88)}`);
+  });
+
+  it("enforces stateless HMAC orderToken binding, expiry, single-use replay, and 403 forged rejection", async () => {
+    process.env.JUPITER_API_KEY = process.env.JUPITER_API_KEY || "test-key";
+    const token = signOrderToken({ requestId: "req-hmac-1", taker: TAKER });
+    expect(token).toMatch(/^[A-Za-z0-9_.-]{16,512}$/);
+
+    // Wrong requestId -> INVALID_ORDER_TOKEN
+    const wrongReq = verifyAndConsumeOrderToken(token, "req-other");
+    expect(wrongReq.ok).toBe(false);
+    if (!wrongReq.ok) expect(wrongReq.code).toBe("INVALID_ORDER_TOKEN");
+
+    // Tampered token -> INVALID_ORDER_TOKEN
+    const tampered = `${token.slice(0, -2)}AA`;
+    const tamperedRes = verifyAndConsumeOrderToken(tampered, "req-hmac-1");
+    expect(tamperedRes.ok).toBe(false);
+    if (!tamperedRes.ok) expect(tamperedRes.code).toBe("INVALID_ORDER_TOKEN");
+
+    // First valid verify consumes token
+    const first = verifyAndConsumeOrderToken(token, "req-hmac-1");
+    expect(first).toEqual({ ok: true, taker: TAKER });
+
+    // Second verify -> ORDER_TOKEN_REPLAYED
+    const replay = verifyAndConsumeOrderToken(token, "req-hmac-1");
+    expect(replay.ok).toBe(false);
+    if (!replay.ok) expect(replay.code).toBe("ORDER_TOKEN_REPLAYED");
+
+    // Expired token -> ORDER_TOKEN_EXPIRED
+    const expiredToken = signOrderToken({
+      requestId: "req-expired-1",
+      taker: TAKER,
+      ttlMs: -10,
+    });
+    const expiredRes = verifyAndConsumeOrderToken(expiredToken, "req-expired-1");
+    expect(expiredRes.ok).toBe(false);
+    if (!expiredRes.ok) expect(expiredRes.code).toBe("ORDER_TOKEN_EXPIRED");
+
+    // Forged token on /api/swap/execute returns 403 with 0 upstream calls
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const unsignedB64 = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER)]);
+    const forgedRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": "198.51.100.85",
+        },
+        body: JSON.stringify({
+          requestId: "req-forged-1",
+          signedTransaction: unsignedB64,
+          orderToken: "forgedPayloadValue.forgedSignatureValue1234567890123456789",
+        }),
+      })
+    );
+    expect(forgedRes.status).toBe(403);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // Signed by ATTACKER instead of the bound TAKER -> 422 TAKER_SIGNATURE_MISMATCH (0 upstream calls)
+    const attackerUnsignedB64 = buildWireTransaction(0, ATTACKER, [makeJupiterSwapIx(ATTACKER)]);
+    const attackerDecoded = getTransactionDecoder().decode(
+      getBase64Encoder().encode(attackerUnsignedB64)
+    );
+    const attackerSignedWire = getTransactionEncoder().encode({
+      ...attackerDecoded,
+      signatures: {
+        ...attackerDecoded.signatures,
+        [address(ATTACKER)]: new Uint8Array(64).fill(3),
+      } as typeof attackerDecoded.signatures,
+    });
+    const attackerSignedB64 = String(getBase64Decoder().decode(attackerSignedWire));
+    const boundToTakerToken = signOrderToken({
+      requestId: "req-taker-mismatch-1",
+      taker: TAKER,
+    });
+    const mismatchRes = await postSwapExecute(
+      new NextRequest("http://localhost:3000/api/swap/execute", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": "198.51.100.86",
+        },
+        body: JSON.stringify({
+          requestId: "req-taker-mismatch-1",
+          signedTransaction: attackerSignedB64,
+          orderToken: boundToTakerToken,
+        }),
+      })
+    );
+    expect(mismatchRes.status).toBe(422);
+    const mismatchBody = (await mismatchRes.json()) as {
+      code: string;
+      verificationCode?: string;
+    };
+    expect(mismatchBody.verificationCode).toBe("TAKER_SIGNATURE_MISMATCH");
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("GAP-2: blocks live >15% priceImpactPct or >5% outAmount drift (409 QUOTE_DRIFT_EXCEEDED) and mints valid orderToken on clean 200 order", async () => {
+    const MINT = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm";
+    const emptyBuckets = [0, 5, 15, 60, 300].map((delaySec) => ({
+      delaySec: delaySec as 0 | 5 | 15 | 60 | 300,
+      medianReturn: 0.06,
+      winRate: 0.8,
+      sampleSize: 5,
+      lowSample: false,
+      tickFillCount: 5,
+      fallbackFillCount: 0,
+      openEventCount: 0,
+    }));
+    const makeCurve = (horizon: "15m" | "1h" | "4h") => ({
+      horizon,
+      buckets: emptyBuckets,
+      events: [],
+      totalQualifyingEvents: 5,
+      realizedEventCount: 5,
+      openEventCount: 0,
+      fallbackFillCount: 0,
+      lowSample: false,
+    });
+    const curves = {
+      "15m": makeCurve("15m"),
+      "1h": makeCurve("1h"),
+      "4h": makeCurve("4h"),
+    } as const;
+
+    auditResponseCache.set(
+      `audit:${MINT}`,
+      {
+        mint: MINT,
+        horizon: "1h",
+        token: {
+          address: MINT,
+          name: "dogwifhat",
+          symbol: "WIF",
+          decimals: 6,
+          imageUrl: null,
+          gtScore: 80,
+          gtScoreDetails: null,
+          mintAuthorityActive: false,
+          freezeAuthorityActive: false,
+          mintAuthorityRaw: "no",
+          freezeAuthorityRaw: "no",
+          holderCount: 100_000,
+        },
+        primaryPool: null,
+        ohlcvBackdrop: [],
+        anchorMode: "top_traders_30d",
+        anchorModeNote: null,
+        traderAudit: {
+          totalTopTradersScanned: 10,
+          excludedBotCount: 2,
+          inactiveTraderCount: 0,
+          excludedAnomalousCount: 0,
+          excludedBots: [],
+          evaluatedTraders: [],
+        },
+        risk: {
+          mintAuthorityActive: false,
+          freezeAuthorityActive: false,
+          recentLpDrainDetected: false,
+          lpDrainPct: null,
+          top10HolderPct: 20,
+          gtScore: 80,
+        },
+        liquidityEvents: {
+          supported: false,
+          events: [],
+          totalRemovedUsd: 0,
+          note: null,
+        },
+        topHolders: { holders: [], top10Percentage: 20, lastUpdatedAt: null },
+        activeCurve: curves["1h"],
+        curvesByHorizon: curves,
+        attribution: {
+          text: "Data by Coingecko API",
+          url: "https://www.coingecko.com/en/api",
+          disclaimer: HALVERA_DISCLAIMER,
+        },
+        meta: {
+          coingeckoCalls: 0,
+          cached: true,
+          coalesced: false,
+          durationMs: 1,
+          generatedAt: new Date().toISOString(),
+        },
+      },
+      60_000,
+      60_000
+    );
+
+    quoteCurveCache.set(
+      `quote:${MINT}:500:50`,
+      {
+        mint: MINT,
+        quoteMint: USDC_MINT,
+        userSizeUsd: 500,
+        slippageBps: 50,
+        ladder: [
+          {
+            sizeUsd: 250,
+            routable: true,
+            rtCost: 0.005,
+            outAmountToken: "500000000",
+          },
+          {
+            sizeUsd: 500,
+            routable: true,
+            rtCost: 0.01,
+            outAmountToken: "1000000000",
+          },
+        ],
+        unroutableCount: 0,
+        allUnroutable: false,
+        meta: {
+          jupiterCalls: 0,
+          cached: true,
+          coalesced: false,
+          durationMs: 1,
+          generatedAt: new Date().toISOString(),
+        },
+      },
+      30_000,
+      30_000
+    );
+
+    process.env.JUPITER_API_KEY = process.env.JUPITER_API_KEY || "test-key";
+    const cleanTxB64 = buildWireTransaction(0, TAKER, [
+      makeComputeBudgetIx(),
+      makeJupiterSwapIx(TAKER),
+    ]);
+
+    const makeOrderReq = (ip: string) =>
+      new NextRequest("http://localhost:3000/api/swap/order", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": ip,
+        },
+        body: JSON.stringify({
+          mint: MINT,
+          taker: TAKER,
+          sizeUsd: 500,
+          delaySec: 15,
+          horizon: "1h",
+          slippageBps: 50,
+        }),
+      });
+
+    // Case A: live |priceImpactPct| = 0.22 (> 15%) -> 409 QUOTE_DRIFT_EXCEEDED
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            requestId: "req-drift-impact",
+            inputMint: USDC_MINT,
+            outputMint: MINT,
+            inAmount: "500000000",
+            outAmount: "990000000",
+            otherAmountThreshold: "985000000",
+            slippageBps: 50,
+            priceImpactPct: "-0.22",
+            routePlan: [],
+            transaction: cleanTxB64,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const impactRes = await postSwapOrder(makeOrderReq("198.51.100.87"));
+    expect(impactRes.status).toBe(409);
+    expect(((await impactRes.json()) as { code: string }).code).toBe(
+      "QUOTE_DRIFT_EXCEEDED"
+    );
+
+    // Case B: live outAmount drifted >5% worse than gated ladder (940M vs 1000M) -> 409 QUOTE_DRIFT_EXCEEDED
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            requestId: "req-drift-out",
+            inputMint: USDC_MINT,
+            outputMint: MINT,
+            inAmount: "500000000",
+            outAmount: "940000000",
+            otherAmountThreshold: "935000000",
+            slippageBps: 50,
+            priceImpactPct: "-0.02",
+            routePlan: [],
+            transaction: cleanTxB64,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const driftRes = await postSwapOrder(makeOrderReq("198.51.100.88"));
+    expect(driftRes.status).toBe(409);
+    expect(((await driftRes.json()) as { code: string }).code).toBe(
+      "QUOTE_DRIFT_EXCEEDED"
+    );
+
+    // Case C: clean live order returns 200 with valid bound HMAC orderToken
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            requestId: "req-clean-200",
+            inputMint: USDC_MINT,
+            outputMint: MINT,
+            inAmount: "500000000",
+            outAmount: "995000000",
+            otherAmountThreshold: "990000000",
+            slippageBps: 50,
+            priceImpactPct: "-0.005",
+            routePlan: [],
+            transaction: cleanTxB64,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const okRes = await postSwapOrder(makeOrderReq("198.51.100.89"));
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as {
+      requestId: string;
+      orderToken: string;
+    };
+    expect(okBody.requestId).toBe("req-clean-200");
+    expect(verifyAndConsumeOrderToken(okBody.orderToken, "req-clean-200")).toEqual({
+      ok: true,
+      taker: TAKER,
+    });
+  });
+
+  it("counts every physical HTTP retry attempt in JupiterClient.callsUsed", async () => {
+    let attempts = 0;
+    const client = new JupiterClient({
+      apiKey: "test-key",
+      fetchImpl: (async () => {
+        attempts += 1;
+        if (attempts < 3) {
+          return new Response(JSON.stringify({ error: "Rate limited" }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "0" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            inputMint: USDC_MINT,
+            outputMint: TAKER,
+            inAmount: "10000000",
+            outAmount: "50000000",
+            slippageBps: 50,
+            routePlan: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }) as typeof fetch,
+    });
+
+    const res = await client.getOrder({
+      inputMint: USDC_MINT,
+      outputMint: TAKER,
+      amount: 10_000_000n,
+      slippageBps: 50,
+      maxRetries: 3,
+    });
+    expect(res.ok).toBe(true);
+    expect(attempts).toBe(3);
+    expect(client.callsUsed).toBe(3);
+  }, 10_000);
+
+  it("rethrows Jupiter 429/503 outages in fetchRoundTripLadder instead of caching NO_ROUTES_FOUND", async () => {
+    const client = new JupiterClient({
+      apiKey: "test-key",
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ error: "Service unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+
+    await expect(
+      client.fetchRoundTripLadder({
+        mint: TAKER,
+        userSizeUsd: 250,
+        slippageBps: 50,
+      })
+    ).rejects.toBeInstanceOf(JupiterApiError);
+  }, 15_000);
 });

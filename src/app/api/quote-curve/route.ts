@@ -30,7 +30,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const parsed = quoteCurveQuerySchema.safeParse({
     mint: searchParams.get("mint") ?? "",
     userSizeUsd: searchParams.get("userSizeUsd") ?? "",
-    slippageBps: searchParams.get("slippageBps") ?? undefined,
+    slippageBps: searchParams.get("slippageBps") || undefined,
   });
 
   if (!parsed.success) {
@@ -49,7 +49,6 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     return NextResponse.json(data, {
       status: 200,
       headers: {
-        ...rateHeaders,
         "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
       },
     });

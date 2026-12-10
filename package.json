@@ -13,12 +13,12 @@
     "bench": "npx tsx scripts/bench.ts"
   },
   "dependencies": {
-    "@solana/client": "latest",
-    "@solana/kit": "latest",
-    "@solana/react-hooks": "latest",
-    "@wallet-ui/react": "latest",
+    "@solana/client": "^1.7.0",
+    "@solana/kit": "^8.6.0",
+    "@solana/react-hooks": "^1.4.1",
+    "@wallet-ui/react": "^4.4.2",
     "lightweight-charts": "^5.0.0",
-    "lucide-react": "latest",
+    "lucide-react": "^1.89.0",
     "next": "^16.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

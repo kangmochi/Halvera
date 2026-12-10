@@ -99,6 +99,13 @@ export function DecayChart({
     });
 
     // lightweight-charts v5 API: chart.addSeries(AreaSeries, opts)
+    const minClose = Math.min(...cleanCandles.map((c) => c.close));
+    const dynamicPrecision =
+      minClose < 0.05 && minClose > 0
+        ? Math.min(12, Math.max(6, Math.ceil(-Math.log10(minClose)) + 3))
+        : 4;
+    const dynamicMinMove = Number((10 ** -dynamicPrecision).toFixed(dynamicPrecision));
+
     const priceSeries = chart.addSeries(AreaSeries, {
       lineColor: "#22d3ee",
       topColor: "rgba(34, 211, 238, 0.22)",
@@ -106,8 +113,8 @@ export function DecayChart({
       lineWidth: 2,
       priceFormat: {
         type: "price",
-        precision: cleanCandles[0]!.close < 0.05 ? 6 : 4,
-        minMove: cleanCandles[0]!.close < 0.05 ? 0.000001 : 0.0001,
+        precision: dynamicPrecision,
+        minMove: dynamicMinMove,
       },
     });
 

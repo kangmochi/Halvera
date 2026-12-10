@@ -13,6 +13,17 @@ import {
   DELAY_BUCKETS_SEC,
   type ExecutableDelaySec,
 } from "@/lib/presets";
+import { BASE58_ADDRESS_REGEX } from "@/lib/security/schemas";
+
+const SOLSCAN_TX_HASH_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+
+function isSafeSolscanTx(txHash: string | null | undefined): txHash is string {
+  return typeof txHash === "string" && SOLSCAN_TX_HASH_REGEX.test(txHash);
+}
+
+function isSafeSolscanAccount(address: string | null | undefined): address is string {
+  return typeof address === "string" && BASE58_ADDRESS_REGEX.test(address);
+}
 
 interface CitationTableProps {
   readonly curve: DecayCurveResult | null;
@@ -37,6 +48,7 @@ function formatPrice(val: number | null): string {
   if (val === null || !Number.isFinite(val)) return "—";
   if (val >= 1) return `$${val.toFixed(4)}`;
   if (val >= 0.01) return `$${val.toFixed(5)}`;
+  if (val > 0 && val < 1e-5) return `$${val.toExponential(3)}`;
   return `$${val.toFixed(7)}`;
 }
 
@@ -151,6 +163,10 @@ export function CitationTable({
                             <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
                               Open
                             </span>
+                          ) : evt.horizonStatus === "missing_exit" ? (
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                              Missing exit
+                            </span>
                           ) : (
                             formatPrice(evt.exitPriceUsd)
                           )}
@@ -167,9 +183,9 @@ export function CitationTable({
                           {evt.horizonStatus === "open" ? "Open" : formatRet(delayRet)}
                         </td>
                         <td className="py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                          {delayFill.source === "tick_trade" && delayFill.txHash ? (
+                          {delayFill.source === "tick_trade" && isSafeSolscanTx(delayFill.txHash) ? (
                             <a
-                              href={`https://solscan.io/tx/${delayFill.txHash}`}
+                              href={`https://solscan.io/tx/${encodeURIComponent(delayFill.txHash)}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300 hover:bg-emerald-500/20"
@@ -177,9 +193,13 @@ export function CitationTable({
                               <span>{shorten(delayFill.txHash, 5, 4)}</span>
                               <ExternalLink className="h-2.5 w-2.5" />
                             </a>
-                          ) : (
+                          ) : delayFill.source === "1m_ohlcv_fallback" ? (
                             <span className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
                               {delayFill.fallbackBadge ?? OHLCV_FALLBACK_BADGE}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">
+                              Missing fill
                             </span>
                           )}
                         </td>
@@ -194,14 +214,20 @@ export function CitationTable({
                                 Tx Proof Drawer · Pool{" "}
                                 <span className="text-slate-200">{shorten(evt.event.poolAddress, 6, 6)}</span>{" "}
                                 · Anchor Buy{" "}
-                                <a
-                                  href={`https://solscan.io/tx/${evt.event.txHash}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="text-cyan-300 underline hover:text-cyan-200"
-                                >
-                                  {shorten(evt.event.txHash, 8, 6)}
-                                </a>
+                                {isSafeSolscanTx(evt.event.txHash) ? (
+                                  <a
+                                    href={`https://solscan.io/tx/${encodeURIComponent(evt.event.txHash)}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-cyan-300 underline hover:text-cyan-200"
+                                  >
+                                    {shorten(evt.event.txHash, 8, 6)}
+                                  </a>
+                                ) : (
+                                  <span className="text-slate-300">
+                                    {shorten(evt.event.txHash, 8, 6)}
+                                  </span>
+                                )}
                               </span>
                               <span>
                                 Exit Target ({evt.horizon}): {formatUtc(evt.exitTargetTimestamp)} ·{" "}
@@ -245,9 +271,9 @@ export function CitationTable({
                                       {formatUtc(f.blockTimestamp)}
                                     </div>
                                     <div className="mt-1.5">
-                                      {f.source === "tick_trade" && f.txHash ? (
+                                      {f.source === "tick_trade" && isSafeSolscanTx(f.txHash) ? (
                                         <a
-                                          href={`https://solscan.io/tx/${f.txHash}`}
+                                          href={`https://solscan.io/tx/${encodeURIComponent(f.txHash)}`}
                                           target="_blank"
                                           rel="noopener noreferrer"
                                           className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:underline"
@@ -255,9 +281,13 @@ export function CitationTable({
                                           <span>Solscan {shorten(f.txHash, 4, 4)}</span>
                                           <ExternalLink className="h-2.5 w-2.5" />
                                         </a>
-                                      ) : (
+                                      ) : f.source === "1m_ohlcv_fallback" ? (
                                         <span className="inline-block rounded bg-amber-500/15 px-1 py-0.5 text-[9px] text-amber-300">
                                           {f.fallbackBadge ?? OHLCV_FALLBACK_BADGE}
+                                        </span>
+                                      ) : (
+                                        <span className="inline-block rounded bg-slate-800 px-1 py-0.5 text-[9px] text-slate-400">
+                                          Missing fill
                                         </span>
                                       )}
                                     </div>
@@ -304,14 +334,18 @@ export function CitationTable({
                       key={t.address}
                       className="flex items-center justify-between border-b border-slate-800/50 pb-1 last:border-0"
                     >
-                      <a
-                        href={`https://solscan.io/account/${t.address}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-cyan-300 hover:underline"
-                      >
-                        {shorten(t.address, 6, 5)}
-                      </a>
+                      {isSafeSolscanAccount(t.address) ? (
+                        <a
+                          href={`https://solscan.io/account/${encodeURIComponent(t.address)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-cyan-300 hover:underline"
+                        >
+                          {shorten(t.address, 6, 5)}
+                        </a>
+                      ) : (
+                        <span className="text-slate-400">{shorten(t.address, 6, 5)}</span>
+                      )}
                       <span
                         className={
                           t.status === "no_entries_30d"

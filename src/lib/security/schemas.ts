@@ -1,22 +1,60 @@
+import { isAddress } from "@solana/kit";
 import { z } from "zod";
+import { normalizeSolanaMint, USDC_MINT } from "../presets";
 
 export const BASE58_ADDRESS_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+export const BASE58_SIGNATURE_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 export const BASE64_TX_REGEX =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-export const REQUEST_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
+export const REQUEST_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/;
+const STRICT_INT_REGEX = /^\d+$/;
+
+function roundUsdToCents(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+const strictDecimalQueryNumber = z
+  .union([
+    z.number(),
+    z
+      .string()
+      .trim()
+      .refine((val) => STRICT_DECIMAL_REGEX.test(val), "Must be a valid decimal number")
+      .transform((val) => Number(val)),
+  ])
+  .refine(Number.isFinite, "Must be a finite number");
+
+const strictIntQueryNumber = z
+  .union([
+    z.number(),
+    z
+      .string()
+      .trim()
+      .refine((val) => STRICT_INT_REGEX.test(val), "Must be a valid decimal integer")
+      .transform((val) => Number(val)),
+  ])
+  .refine((val) => Number.isInteger(val), "Must be an integer");
 
 /**
  * Strict Solana base58 public key / mint validator.
- * Rejects path traversal (../), URLs, SSRF payloads, whitespace, and non-base58 characters.
+ * Verifies both base58 regex and exact 32-byte decoded Solana address length via @solana/kit.
+ * Rejects path traversal (../), URLs, SSRF payloads, whitespace, and non-32-byte strings.
  */
 export const solanaAddressSchema = z
   .string()
   .min(32, "Invalid Solana address length")
   .max(44, "Invalid Solana address length")
   .refine(
-    (val) => BASE58_ADDRESS_REGEX.test(val),
-    "Must be a valid base58 Solana address (32-44 chars, no 0/O/I/l or special characters)"
+    (val) => BASE58_ADDRESS_REGEX.test(val) && isAddress(val),
+    "Must be a valid 32-byte base58 Solana address (32-44 chars, no 0/O/I/l or special characters)"
   );
+
+const nonUsdcTargetMintSchema = solanaAddressSchema.refine(
+  (val) => normalizeSolanaMint(val) !== USDC_MINT,
+  "Target mint cannot be USDC (quote currency)"
+);
 
 export const holdHorizonSchema = z.enum(["15m", "1h", "4h"]);
 
@@ -41,17 +79,14 @@ export type AuditQuery = z.infer<typeof auditQuerySchema>;
  * GET /api/quote-curve?mint=<base58>&userSizeUsd=<1..1000000>&slippageBps=<10..500>
  */
 export const quoteCurveQuerySchema = z.object({
-  mint: solanaAddressSchema,
-  userSizeUsd: z.coerce
-    .number()
-    .refine(Number.isFinite, "userSizeUsd must be finite")
-    .min(1, "userSizeUsd must be at least $1")
-    .max(1_000_000, "userSizeUsd cannot exceed $1,000,000"),
-  slippageBps: z.coerce
-    .number()
-    .int("slippageBps must be an integer")
-    .min(10, "slippageBps must be at least 10 bps")
-    .max(500, "slippageBps cannot exceed 500 bps")
+  mint: nonUsdcTargetMintSchema,
+  userSizeUsd: strictDecimalQueryNumber
+    .refine((val) => val >= 1, "userSizeUsd must be at least $1")
+    .refine((val) => val <= 1_000_000, "userSizeUsd cannot exceed $1,000,000")
+    .transform(roundUsdToCents),
+  slippageBps: strictIntQueryNumber
+    .refine((val) => val >= 10, "slippageBps must be at least 10 bps")
+    .refine((val) => val <= 500, "slippageBps cannot exceed 500 bps")
     .default(50),
 });
 
@@ -62,13 +97,14 @@ export type QuoteCurveQuery = z.infer<typeof quoteCurveQuerySchema>;
  */
 export const swapOrderBodySchema = z
   .object({
-    mint: solanaAddressSchema,
+    mint: nonUsdcTargetMintSchema,
     taker: solanaAddressSchema,
     sizeUsd: z
       .number()
       .refine(Number.isFinite, "sizeUsd must be finite")
       .min(1, "sizeUsd must be at least $1")
-      .max(100_000, "sizeUsd cannot exceed $100,000"),
+      .max(100_000, "sizeUsd cannot exceed $100,000")
+      .transform(roundUsdToCents),
     delaySec: executableDelaySecSchema,
     horizon: holdHorizonSchema,
     slippageBps: z
@@ -98,10 +134,18 @@ export const swapExecuteBodySchema = z
     signedTransaction: z
       .string()
       .min(64, "signedTransaction is too short")
-      .max(8192, "signedTransaction exceeds max encoded Solana transaction size")
+      .max(2048, "signedTransaction exceeds max encoded Solana transaction size")
       .refine(
         (val) => BASE64_TX_REGEX.test(val),
         "signedTransaction must be valid base64"
+      ),
+    orderToken: z
+      .string()
+      .min(16, "orderToken is required")
+      .max(512, "orderToken too long")
+      .refine(
+        (val) => /^[A-Za-z0-9_.-]+$/.test(val),
+        "Invalid orderToken format"
       ),
   })
   .strict();
@@ -109,7 +153,7 @@ export const swapExecuteBodySchema = z
 export type SwapExecuteBody = z.infer<typeof swapExecuteBodySchema>;
 
 export function isValidSolanaAddress(value: string): boolean {
-  return BASE58_ADDRESS_REGEX.test(value);
+  return BASE58_ADDRESS_REGEX.test(value) && isAddress(value);
 }
 
 export function formatValidationError(error: z.ZodError): {

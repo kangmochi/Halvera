@@ -162,7 +162,10 @@ export function classifyTopTraders(
   const excludedBots: ClassifiedTrader[] = [];
 
   for (const trader of traders) {
-    const buyCount = safeFiniteNumber(trader.totalBuyCount) ?? 0;
+    const buyCount =
+      trader.totalBuyCount === Number.POSITIVE_INFINITY
+        ? Number.MAX_SAFE_INTEGER
+        : (safeFiniteNumber(trader.totalBuyCount) ?? 0);
     const realizedPnlUsd = safeFiniteNumber(trader.realizedPnlUsd);
     const unrealizedPnlUsd = safeFiniteNumber(trader.unrealizedPnlUsd);
 
@@ -385,7 +388,8 @@ export function findOhlcvCloseAt(
   sortedCandles: readonly OhlcvCandle[],
   targetTimestampSec: number,
   maxLookbackSec = 3600,
-  maxForwardToleranceSec = 120
+  maxForwardToleranceSec = 60,
+  minCandleTimestampSec?: number
 ): { priceUsd: number; candleTimestamp: number } | null {
   const len = sortedCandles.length;
   if (len === 0) {
@@ -415,9 +419,21 @@ export function findOhlcvCloseAt(
 
   if (bestIdx !== -1) {
     const candidate = sortedCandles[bestIdx];
-    if (candidate && target - candidate.timestamp <= maxLookbackSec) {
+    if (
+      candidate &&
+      target - candidate.timestamp <= maxLookbackSec &&
+      (minCandleTimestampSec === undefined || candidate.timestamp >= minCandleTimestampSec)
+    ) {
+      // CoinGecko 1m OHLCV timestamp is candle OPEN time [C, C+60).
+      // When target falls inside an unclosed minute bar, prefer candle.open to guarantee zero look-ahead.
+      const useOpenPrice =
+        target < candidate.timestamp + 60 &&
+        Number.isFinite(candidate.open) &&
+        candidate.open > 0;
       return {
-        priceUsd: assertPositiveFiniteNumber(candidate.close, "ohlcv.close"),
+        priceUsd: useOpenPrice
+          ? assertPositiveFiniteNumber(candidate.open, "ohlcv.open")
+          : assertPositiveFiniteNumber(candidate.close, "ohlcv.close"),
         candleTimestamp: candidate.timestamp,
       };
     }
@@ -427,7 +443,11 @@ export function findOhlcvCloseAt(
   const nextIdx = bestIdx + 1;
   if (nextIdx < len) {
     const nextCandle = sortedCandles[nextIdx];
-    if (nextCandle && nextCandle.timestamp - target <= maxForwardToleranceSec) {
+    if (
+      nextCandle &&
+      nextCandle.timestamp - target <= maxForwardToleranceSec &&
+      (minCandleTimestampSec === undefined || nextCandle.timestamp >= minCandleTimestampSec)
+    ) {
       return {
         priceUsd: assertPositiveFiniteNumber(nextCandle.close, "ohlcv.close"),
         candleTimestamp: nextCandle.timestamp,
@@ -513,7 +533,7 @@ export function computeMedian(values: readonly number[]): number | null {
   }
   const left = copy[mid - 1]!;
   const right = copy[mid]!;
-  return assertFiniteNumber((left + right) / 2, "median");
+  return assertFiniteNumber(left + (right - left) / 2, "median");
 }
 
 /**
@@ -575,7 +595,8 @@ export function replayEventFills(
 
     // +5m (300s) always uses targeted 1m OHLCV close with explicit fallback badge
     if (d === 300) {
-      const ohlcv = findOhlcvCloseAt(sortedCandles, targetTs);
+      const buyMinuteTs = Math.floor(T / 60) * 60;
+      const ohlcv = findOhlcvCloseAt(sortedCandles, targetTs, 180, 60, buyMinuteTs);
       fills[300] = {
         delaySec: 300,
         targetTimestamp: targetTs,
@@ -615,7 +636,8 @@ export function replayEventFills(
       : cleanRangeTrades.length === 0
         ? "zero_swaps_in_75s_window"
         : "no_tick_after_delay_in_window";
-    const ohlcv = findOhlcvCloseAt(sortedCandles, targetTs);
+    const buyMinuteTs = Math.floor(T / 60) * 60;
+    const ohlcv = findOhlcvCloseAt(sortedCandles, targetTs, 180, 60, buyMinuteTs);
     fills[d] = {
       delaySec: d,
       targetTimestamp: targetTs,
@@ -687,8 +709,8 @@ export function computeDecayCurve(
       }
     }
 
-    // Unelapsed horizon: mark "Open" and exclude from realized median (never 0%)
-    if (exitTargetTs > safeNow) {
+    // Unelapsed horizon (or in-progress exit 1m bar): mark "Open" and exclude from realized median (never 0%)
+    if (exitTargetTs + 60 > safeNow) {
       openEventCount += 1;
       eventReplays.push({
         event: input.event,
@@ -704,7 +726,8 @@ export function computeDecayCurve(
       continue;
     }
 
-    const exitCandle = findOhlcvCloseAt(sortedCandles, exitTargetTs);
+    const minExitCandleTs = Math.floor((input.event.blockTimestamp + 300) / 60) * 60;
+    const exitCandle = findOhlcvCloseAt(sortedCandles, exitTargetTs, 600, 60, minExitCandleTs);
     if (!exitCandle) {
       eventReplays.push({
         event: input.event,

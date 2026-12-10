@@ -1,6 +1,7 @@
 import {
   CoinGeckoClient,
   MAX_AUDIT_COINGECKO_CALLS,
+  parseTimestampSec,
   type LiquidityEventsResult,
   type TokenInfoData,
   type TokenPoolData,
@@ -52,8 +53,8 @@ export interface AuditResponse {
     readonly imageUrl: string | null;
     readonly gtScore: number | null;
     readonly gtScoreDetails: TokenInfoData["gtScoreDetails"];
-    readonly mintAuthorityActive: boolean;
-    readonly freezeAuthorityActive: boolean;
+    readonly mintAuthorityActive: boolean | null;
+    readonly freezeAuthorityActive: boolean | null;
     readonly mintAuthorityRaw: string | null;
     readonly freezeAuthorityRaw: string | null;
     readonly holderCount: number | null;
@@ -99,28 +100,70 @@ function selectPoolWhaleFallbackEvents(
 ): { events: QualifyingBuyEvent[]; excludedAnomalousCount: number } {
   let excludedAnomalousCount = 0;
 
-  // Count frequency per wallet in this slice to exclude high-frequency pool bots
+  // Count frequency per wallet and detect atomic same-block/2s buy+sell MEV sandwiches
   const walletFreq = new Map<string, number>();
+  const walletBuyTimes = new Map<string, number[]>();
+  const walletSellTimes = new Map<string, number[]>();
   for (const t of poolTrades) {
     walletFreq.set(t.walletAddress, (walletFreq.get(t.walletAddress) ?? 0) + 1);
+    if (Number.isFinite(t.blockTimestamp) && t.blockTimestamp > 0) {
+      const map = t.kind === "buy" ? walletBuyTimes : t.kind === "sell" ? walletSellTimes : null;
+      if (map) {
+        const arr = map.get(t.walletAddress) ?? [];
+        arr.push(t.blockTimestamp);
+        map.set(t.walletAddress, arr);
+      }
+    }
   }
 
+  const atomicSandwichWallets = new Set<string>();
+  for (const [wallet, buys] of walletBuyTimes.entries()) {
+    const sells = walletSellTimes.get(wallet);
+    if (!sells) continue;
+    let isSandwich = false;
+    for (const bt of buys) {
+      for (const st of sells) {
+        if (Math.abs(bt - st) <= 2) {
+          isSandwich = true;
+          break;
+        }
+      }
+      if (isSandwich) break;
+    }
+    if (isSandwich) {
+      atomicSandwichWallets.add(wallet);
+    }
+  }
+
+  const minTimestamp = nowSec - LOOKBACK_WINDOW_SEC;
   const cleanBuys: QualifyingBuyEvent[] = [];
   for (const t of poolTrades) {
+    if (
+      !Number.isFinite(t.blockTimestamp) ||
+      t.blockTimestamp < minTimestamp ||
+      t.blockTimestamp > nowSec
+    ) {
+      continue;
+    }
     if (t.isAnomalous || !Number.isFinite(t.priceUsd) || t.priceUsd <= 0) {
       excludedAnomalousCount += 1;
       continue;
     }
     if (t.kind !== "buy") continue;
-    if (t.volumeUsd < 250) continue;
+    if (!Number.isFinite(t.volumeUsd) || t.volumeUsd < 250) continue;
+    if (!t.txHash || !t.poolAddress) {
+      excludedAnomalousCount += 1;
+      continue;
+    }
     if (botAddresses.has(t.walletAddress)) continue;
+    if (atomicSandwichWallets.has(t.walletAddress)) continue;
     if ((walletFreq.get(t.walletAddress) ?? 0) > 10) continue;
 
     cleanBuys.push({
-      eventId: `${t.poolAddress}:${t.blockTimestamp}:${t.txHash.slice(0, 12)}`,
+      eventId: `${t.poolAddress}:${Math.floor(t.blockTimestamp)}:${t.txHash.slice(0, 12)}`,
       walletAddress: t.walletAddress,
       txHash: t.txHash,
-      blockTimestamp: t.blockTimestamp,
+      blockTimestamp: Math.floor(t.blockTimestamp),
       poolAddress: t.poolAddress,
       anchorPriceUsd: t.priceUsd,
       volumeUsd: t.volumeUsd,
@@ -171,7 +214,8 @@ function candlesCoverEvent(
   const earliest = candles[0]!.timestamp;
   const latest = candles[candles.length - 1]!.timestamp;
   const neededEnd = Math.min(nowSec, eventTimestampSec + 14_400);
-  return earliest <= eventTimestampSec + 120 && latest >= neededEnd - 180;
+  const buyMinuteStart = Math.floor(eventTimestampSec / 60) * 60;
+  return earliest <= buyMinuteStart + 60 && latest >= neededEnd - 180;
 }
 
 export interface RunAuditOptions {
@@ -230,6 +274,14 @@ export async function runTokenAudit(
       ]);
 
       const primaryPool = pools[0] ?? null;
+      const poolTokenSideMap = new Map<string, "base" | "quote">();
+      for (const p of pools) {
+        const isQuoteSide =
+          p.quoteTokenAddress === normalizedMint &&
+          p.baseTokenAddress !== normalizedMint;
+        poolTokenSideMap.set(p.address, isQuoteSide ? "quote" : "base");
+      }
+
       const decimalsPromise =
         tokenInfo?.decimals !== null && tokenInfo?.decimals !== undefined
           ? Promise.resolve(tokenInfo.decimals)
@@ -247,23 +299,29 @@ export async function runTokenAudit(
         (t) => t.totalBuyCount > 0
       );
 
-      // Kick off primaryOhlcv, liquidityEvents, and pool large-trade fallback in background
-      // immediately so they overlap with walletTrades (saves an entire round-trip while staying <=22 calls).
+      // Kick off primaryOhlcv and liquidityEvents in background so they overlap with walletTrades.
+      // Attach no-op rejection handlers so an early Phase B rejection never triggers Node UnhandledPromiseRejection.
       const primaryOhlcvPromise = primaryPool
-        ? cg.getPoolOhlcvMinute(primaryPool.address, { limit: 1000 })
+        ? cg.getPoolOhlcvMinute(primaryPool.address, {
+            limit: 1000,
+            token: poolTokenSideMap.get(primaryPool.address) ?? normalizedMint,
+          })
         : Promise.resolve([] as readonly OhlcvCandle[]);
       const liquidityEventsPromise = primaryPool
-        ? cg.getPoolLiquidityEvents(primaryPool.address)
+        ? cg.getPoolLiquidityEvents(primaryPool.address, nowSec)
         : Promise.resolve<LiquidityEventsResult>({
             supported: false,
             events: [],
             totalRemovedUsd: 0,
+            totalAddedUsd: 0,
+            recentRemovedUsd: 0,
+            recentAddedUsd: 0,
+            truncated: false,
             note: "No primary liquidity pool found for this mint.",
           });
-      const poolFallbackTradesPromise =
-        primaryPool && cg.callsRemaining >= 10
-          ? cg.getPoolRecentLargeTrades(primaryPool.address, normalizedMint, 250)
-          : Promise.resolve([] as readonly RawWalletTrade[]);
+      void primaryOhlcvPromise.catch(() => {});
+      void liquidityEventsPromise.catch(() => {});
+      void decimalsPromise.catch(() => {});
 
       // Phase B: Await ONLY walletTrades (<=5 parallel calls) before selecting anchor events
       const walletTradeEntries = await Promise.all(
@@ -292,9 +350,13 @@ export async function runTokenAudit(
       let anchorModeNote: string | null = null;
       let excludedAnomalousCount = primarySelection.excludedAnomalousCount;
 
-      // Secondary anchor fallback ONLY when all top-20 non-bot traders have 0 buys in 30d
-      if (selectedEvents.length === 0 && primaryPool) {
-        const poolLargeTrades = await poolFallbackTradesPromise;
+      // Secondary anchor fallback lazily ONLY when all top-20 non-bot traders have 0 buys in 30d
+      if (selectedEvents.length === 0 && primaryPool && cg.callsRemaining >= 2) {
+        const poolLargeTrades = await cg.getPoolRecentLargeTrades(
+          primaryPool.address,
+          normalizedMint,
+          250
+        );
         const fallbackSel = selectPoolWhaleFallbackEvents(
           poolLargeTrades,
           botAddressSet,
@@ -305,7 +367,7 @@ export async function runTokenAudit(
         if (fallbackSel.events.length > 0) {
           selectedEvents = fallbackSel.events;
           anchorMode = "pool_whale_flow_24h";
-          anchorModeNote = `All non-bot top-20 traders had "${NO_ENTRIES_30D_LABEL}"; replaying ${selectedEvents.length} verified non-bot whale buys (>= $250) on ${primaryPool.name}.`;
+          anchorModeNote = `All evaluated top non-bot traders had "${NO_ENTRIES_30D_LABEL}"; replaying ${selectedEvents.length} verified non-bot whale buys (>= $250) on ${primaryPool.name}.`;
         }
       }
 
@@ -334,7 +396,9 @@ export async function runTokenAudit(
           decimalsPromise,
         ]);
 
-      // Deduplicate targeted OHLCV windows by (poolAddress, 3-hour bucket) while respecting <=22 call cap
+      // Deduplicate targeted OHLCV windows by (poolAddress, 12-hour bucket) with limit=1000
+      // (720m bucket + 250m forward = 970m <= 1000m) while respecting the <=22 call cap.
+      const TARGETED_BUCKET_SEC = 43_200;
       const targetedOhlcvKeys = new Map<
         string,
         { poolAddress: string; beforeTimestamp: number }
@@ -346,7 +410,7 @@ export async function runTokenAudit(
           candlesCoverEvent(primaryOhlcv, evt.blockTimestamp, nowSec);
         if (coveredByPrimary) continue;
 
-        const bucketKey = `${evt.poolAddress}:${Math.floor(evt.blockTimestamp / 10_800)}`;
+        const bucketKey = `${evt.poolAddress}:${Math.floor(evt.blockTimestamp / TARGETED_BUCKET_SEC)}`;
         const existing = targetedOhlcvKeys.get(bucketKey);
         const beforeTs = evt.blockTimestamp + 15_000;
         if (!existing || beforeTs > existing.beforeTimestamp) {
@@ -368,7 +432,8 @@ export async function runTokenAudit(
           targetedEntries.map(async ([bucketKey, spec]) => {
             const candles = await cg.getPoolOhlcvMinute(spec.poolAddress, {
               beforeTimestamp: spec.beforeTimestamp,
-              limit: 260,
+              limit: 1000,
+              token: poolTokenSideMap.get(spec.poolAddress) ?? normalizedMint,
             });
             return [bucketKey, candles] as const;
           })
@@ -379,10 +444,17 @@ export async function runTokenAudit(
       }
 
       const replayInputs: EventReplayInput[] = rangeResults.map(({ evt, range }) => {
-        const bucketKey = `${evt.poolAddress}:${Math.floor(evt.blockTimestamp / 10_800)}`;
+        const coveredByPrimary =
+          primaryPool !== null &&
+          evt.poolAddress === primaryPool.address &&
+          candlesCoverEvent(primaryOhlcv, evt.blockTimestamp, nowSec);
+        const bucketKey = `${evt.poolAddress}:${Math.floor(evt.blockTimestamp / TARGETED_BUCKET_SEC)}`;
         const targeted = targetedOhlcvMap.get(bucketKey);
-        const ohlcvCandles =
-          targeted && targeted.length > 0 ? targeted : primaryOhlcv;
+        const ohlcvCandles = coveredByPrimary
+          ? primaryOhlcv
+          : targeted && targeted.length > 0
+            ? targeted
+            : [];
         return {
           event: evt,
           rangeTrades: range.trades,
@@ -396,24 +468,36 @@ export async function runTokenAudit(
       const top10HolderPct =
         topHolders.top10Percentage ?? tokenInfo?.infoTop10HolderPct ?? null;
       const reserveUsd = primaryPool?.reserveInUsd ?? null;
+      const netRemovedUsd =
+        liquidityEvents.recentRemovedUsd !== undefined &&
+        liquidityEvents.recentAddedUsd !== undefined
+          ? Math.max(0, liquidityEvents.recentRemovedUsd - liquidityEvents.recentAddedUsd)
+          : Math.max(
+              0,
+              liquidityEvents.totalRemovedUsd - (liquidityEvents.totalAddedUsd ?? 0)
+            );
       const lpDrainPct =
         liquidityEvents.supported &&
         reserveUsd !== null &&
-        reserveUsd > 0 &&
-        liquidityEvents.totalRemovedUsd > 0
-          ? (liquidityEvents.totalRemovedUsd /
-              (reserveUsd + liquidityEvents.totalRemovedUsd)) *
-            100
+        reserveUsd >= 0 &&
+        netRemovedUsd > 0
+          ? reserveUsd === 0
+            ? 100
+            : (netRemovedUsd / (reserveUsd + netRemovedUsd)) * 100
           : null;
 
+      const topHoldersUpdatedSec = parseTimestampSec(topHolders.lastUpdatedAt);
+      const staleData =
+        topHoldersUpdatedSec !== null && nowSec - topHoldersUpdatedSec > 86_400;
+
       const risk: TokenRiskAssessment = {
-        mintAuthorityActive: tokenInfo?.mintAuthorityActive ?? false,
-        freezeAuthorityActive: tokenInfo?.freezeAuthorityActive ?? false,
+        mintAuthorityActive: tokenInfo?.mintAuthorityActive ?? null,
+        freezeAuthorityActive: tokenInfo?.freezeAuthorityActive ?? null,
         recentLpDrainDetected: lpDrainPct !== null && lpDrainPct >= 25,
         lpDrainPct,
         top10HolderPct,
         gtScore: tokenInfo?.gtScore ?? null,
-        staleData: false,
+        staleData,
       };
 
       const durationMs = Math.max(
@@ -432,8 +516,8 @@ export async function runTokenAudit(
           imageUrl: tokenInfo?.imageUrl ?? null,
           gtScore: tokenInfo?.gtScore ?? null,
           gtScoreDetails: tokenInfo?.gtScoreDetails ?? null,
-          mintAuthorityActive: tokenInfo?.mintAuthorityActive ?? false,
-          freezeAuthorityActive: tokenInfo?.freezeAuthorityActive ?? false,
+          mintAuthorityActive: tokenInfo?.mintAuthorityActive ?? null,
+          freezeAuthorityActive: tokenInfo?.freezeAuthorityActive ?? null,
           mintAuthorityRaw: tokenInfo?.mintAuthorityRaw ?? null,
           freezeAuthorityRaw: tokenInfo?.freezeAuthorityRaw ?? null,
           holderCount: tokenInfo?.holderCount ?? null,

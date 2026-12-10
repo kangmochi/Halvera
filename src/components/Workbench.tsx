@@ -13,8 +13,10 @@ import { evaluateEdgeGate } from "@/lib/math/sizing";
 import {
   COINGECKO_ATTRIBUTION_TEXT,
   COINGECKO_ATTRIBUTION_URL,
+  findPresetByMint,
   HALVERA_DISCLAIMER,
   HOLD_HORIZONS,
+  normalizeSolanaMint,
   TOKEN_PRESETS,
   type ExecutableDelaySec,
   type HoldHorizon,
@@ -74,6 +76,12 @@ export function Workbench() {
 
   const auditAbortRef = useRef<AbortController | null>(null);
   const quoteAbortRef = useRef<AbortController | null>(null);
+  const userSizeUsdRef = useRef<number>(userSizeUsd);
+  const lastAutoQuotedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    userSizeUsdRef.current = userSizeUsd;
+  }, [userSizeUsd]);
 
   const fetchAudit = useCallback(async (mint: string, initialHorizon: HoldHorizon) => {
     auditAbortRef.current?.abort();
@@ -141,7 +149,8 @@ export function Workbench() {
   }, [activeMint, fetchAudit]);
 
   useEffect(() => {
-    void fetchQuoteCurve(activeMint, 1_000, slippageBps);
+    lastAutoQuotedKeyRef.current = null;
+    void fetchQuoteCurve(activeMint, userSizeUsdRef.current, slippageBps);
   }, [activeMint, slippageBps, fetchQuoteCurve]);
 
   function handleSelectPreset(mint: string) {
@@ -161,11 +170,66 @@ export function Workbench() {
     setActiveMint(cleaned);
   }
 
+  // Strictly match audit & quoteCurve to activeMint + slippageBps so cross-token
+  // async races or upstream errors can never evaluate Token A's edge for Token B.
+  const normalizedActiveMint = useMemo(
+    () => normalizeSolanaMint(activeMint),
+    [activeMint]
+  );
+
+  const matchedAudit = useMemo(() => {
+    if (!audit) return null;
+    return normalizeSolanaMint(audit.mint) === normalizedActiveMint ? audit : null;
+  }, [audit, normalizedActiveMint]);
+
+  const matchedQuoteCurve = useMemo(() => {
+    if (!quoteCurve) return null;
+    return normalizeSolanaMint(quoteCurve.mint) === normalizedActiveMint &&
+      quoteCurve.slippageBps === slippageBps
+      ? quoteCurve
+      : null;
+  }, [quoteCurve, normalizedActiveMint, slippageBps]);
+
+  // Auto-quote out-of-ladder sizes (e.g. $1-$2 dust swaps or >$50k) with 350ms debounce
+  // so client Edge Gate stays consistent with server /api/swap/order without extra calls inside [$250..$50k].
+  useEffect(() => {
+    if (!matchedQuoteCurve || quoteLoading) return;
+    const ladder = matchedQuoteCurve.ladder;
+    if (ladder.length === 0) return;
+
+    const rounded = Math.round(userSizeUsd * 100) / 100;
+    const hasExact = ladder.some((pt) => Math.abs(pt.sizeUsd - rounded) < 0.005);
+    if (hasExact) return;
+
+    const sizes = ladder.map((pt) => pt.sizeUsd);
+    const minLadder = Math.min(...sizes);
+    const maxLadder = Math.max(...sizes);
+    if (rounded >= minLadder && rounded <= maxLadder) return;
+
+    const autoKey = `${normalizedActiveMint}:${rounded}:${slippageBps}`;
+    if (lastAutoQuotedKeyRef.current === autoKey) return;
+
+    const timer = window.setTimeout(() => {
+      lastAutoQuotedKeyRef.current = autoKey;
+      void fetchQuoteCurve(activeMint, rounded, slippageBps);
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activeMint,
+    normalizedActiveMint,
+    userSizeUsd,
+    slippageBps,
+    matchedQuoteCurve,
+    quoteLoading,
+    fetchQuoteCurve,
+  ]);
+
   // Instant <1ms client recomputation when toggling delay, horizon, or sliding position size!
   const activeCurve = useMemo(() => {
-    if (!audit) return null;
-    return audit.curvesByHorizon[horizon] ?? audit.activeCurve;
-  }, [audit, horizon]);
+    if (!matchedAudit) return null;
+    return matchedAudit.curvesByHorizon[horizon] ?? matchedAudit.activeCurve;
+  }, [matchedAudit, horizon]);
 
   const activeDelayBucket = useMemo(() => {
     if (!activeCurve) return null;
@@ -173,17 +237,21 @@ export function Workbench() {
   }, [activeCurve, activeDelaySec]);
 
   const edgeGate = useMemo(() => {
-    if (!activeCurve || !quoteCurve) return null;
+    if (!activeCurve || !matchedQuoteCurve) return null;
     return evaluateEdgeGate({
       medianReturn: activeDelayBucket?.medianReturn ?? null,
       sampleSize: activeDelayBucket?.sampleSize ?? 0,
       userSizeUsd,
-      ladder: quoteCurve.ladder,
-      risk: audit?.risk,
+      ladder: matchedQuoteCurve.ladder,
+      risk: matchedAudit?.risk,
     });
-  }, [activeCurve, activeDelayBucket, quoteCurve, userSizeUsd, audit?.risk]);
+  }, [activeCurve, activeDelayBucket, matchedQuoteCurve, userSizeUsd, matchedAudit?.risk]);
 
-  const tokenSymbol = (audit?.token.symbol ?? "TOKEN").toUpperCase();
+  const tokenSymbol = (
+    matchedAudit?.token.symbol ??
+    findPresetByMint(normalizedActiveMint)?.symbol ??
+    normalizedActiveMint.slice(0, 6)
+  ).toUpperCase();
 
   return (
     <div className="min-h-screen bg-[#06090e] text-slate-200">
@@ -291,7 +359,7 @@ export function Workbench() {
         ) : null}
 
         {/* Risk Telemetry Strip */}
-        <RiskStrip audit={audit} loading={auditLoading} />
+        <RiskStrip audit={matchedAudit} loading={auditLoading || !matchedAudit} />
 
         {/* Interactive Size / Delay / Horizon / Slippage Parameter Cockpit */}
         <section
@@ -351,7 +419,16 @@ export function Workbench() {
                 <button
                   key={sz}
                   type="button"
-                  onClick={() => setUserSizeUsd(sz)}
+                  onClick={() => {
+                    setUserSizeUsd(sz);
+                    const hasExact = matchedQuoteCurve?.ladder.some(
+                      (pt) => Math.abs(pt.sizeUsd - sz) < 0.005
+                    );
+                    if (matchedQuoteCurve && !hasExact) {
+                      lastAutoQuotedKeyRef.current = `${normalizedActiveMint}:${sz}:${slippageBps}`;
+                      void fetchQuoteCurve(activeMint, sz, slippageBps);
+                    }
+                  }}
                   className={`rounded border px-2 py-0.5 font-mono text-[10px] tabular-nums transition ${
                     userSizeUsd === sz
                       ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-200"
@@ -481,7 +558,7 @@ export function Workbench() {
                   : "UNROUTABLE"}
               </span>
               <span className="text-[10px] text-slate-500">
-                {quoteCurve ? `${quoteCurve.meta.jupiterCalls} Jup calls` : "Quoting…"}
+                {matchedQuoteCurve ? `${matchedQuoteCurve.meta.jupiterCalls} Jup calls` : "Quoting…"}
               </span>
             </div>
           </div>
@@ -515,7 +592,7 @@ export function Workbench() {
                 {formatSignedPct(edgeGate?.netEv)}
               </span>
               <span className="text-[10px] text-slate-500">
-                {audit ? `${audit.meta.coingeckoCalls} CG · ${Math.round(audit.meta.durationMs)}ms` : "Auditing…"}
+                {matchedAudit ? `${matchedAudit.meta.coingeckoCalls} CG · ${Math.round(matchedAudit.meta.durationMs)}ms` : "Auditing…"}
               </span>
             </div>
           </div>
@@ -528,32 +605,32 @@ export function Workbench() {
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <DecayChart
                 curve={activeCurve}
-                ohlcvBackdrop={audit?.ohlcvBackdrop ?? []}
+                ohlcvBackdrop={matchedAudit?.ohlcvBackdrop ?? []}
                 activeDelaySec={activeDelaySec}
                 onSelectDelay={setActiveDelaySec}
-                anchorMode={audit?.anchorMode ?? "none"}
-                anchorModeNote={audit?.anchorModeNote ?? null}
+                anchorMode={matchedAudit?.anchorMode ?? "none"}
+                anchorModeNote={matchedAudit?.anchorModeNote ?? null}
                 tokenSymbol={tokenSymbol}
-                loading={auditLoading}
+                loading={auditLoading || !matchedAudit}
               />
 
               <SizingCurve
-                ladder={quoteCurve?.ladder ?? []}
+                ladder={matchedQuoteCurve?.ladder ?? []}
                 edgeGate={edgeGate}
                 userSizeUsd={userSizeUsd}
                 activeDelaySec={activeDelaySec}
                 horizon={horizon}
                 slippageBps={slippageBps}
-                loading={quoteLoading}
+                loading={quoteLoading || !matchedQuoteCurve}
               />
             </div>
 
             <CitationTable
               curve={activeCurve}
               activeDelaySec={activeDelaySec}
-              excludedBots={audit?.traderAudit.excludedBots ?? []}
-              evaluatedTraders={audit?.traderAudit.evaluatedTraders ?? []}
-              excludedAnomalousCount={audit?.traderAudit.excludedAnomalousCount ?? 0}
+              excludedBots={matchedAudit?.traderAudit.excludedBots ?? []}
+              evaluatedTraders={matchedAudit?.traderAudit.evaluatedTraders ?? []}
+              excludedAnomalousCount={matchedAudit?.traderAudit.excludedAnomalousCount ?? 0}
             />
           </div>
 
@@ -568,7 +645,11 @@ export function Workbench() {
                 horizon={horizon}
                 slippageBps={slippageBps}
                 edgeGate={edgeGate}
-                loading={auditLoading || quoteLoading}
+                loading={
+                  auditLoading ||
+                  quoteLoading ||
+                  (!errorMsg && (!matchedAudit || !matchedQuoteCurve))
+                }
               />
             </div>
           </div>

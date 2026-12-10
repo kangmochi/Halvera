@@ -50,6 +50,7 @@ export class SlidingWindowRateLimiter {
       const oldestInWindow = active[0] ?? nowMs;
       const resetAtMs = oldestInWindow + this.windowMs;
       const retryAfterSec = Math.max(1, Math.ceil((resetAtMs - nowMs) / 1000));
+      this.hits.delete(key);
       this.hits.set(key, active);
       return {
         allowed: false,
@@ -60,15 +61,23 @@ export class SlidingWindowRateLimiter {
       };
     }
 
-    // Evict oldest key if map reaches cap to avoid unbounded memory growth
+    // Sweep expired buckets before falling back to LRU eviction to prevent spoofed-IP churn
     if (!this.hits.has(key) && this.hits.size >= this.maxKeys) {
-      const firstKey = this.hits.keys().next().value;
-      if (firstKey !== undefined) {
-        this.hits.delete(firstKey);
+      for (const [k, timestamps] of this.hits) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= windowStart) {
+          this.hits.delete(k);
+        }
+      }
+      if (this.hits.size >= this.maxKeys) {
+        const firstKey = this.hits.keys().next().value;
+        if (firstKey !== undefined) {
+          this.hits.delete(firstKey);
+        }
       }
     }
 
     active.push(nowMs);
+    this.hits.delete(key);
     this.hits.set(key, active);
 
     const oldest = active[0] ?? nowMs;
@@ -91,17 +100,46 @@ export class SlidingWindowRateLimiter {
   }
 }
 
-export function extractClientIp(headers: Headers): string {
-  const forwarded = headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first && first.length <= 64) {
-      return first;
-    }
+const VALID_IP_TOKEN_REGEX = /^[0-9a-fA-F:.]{2,64}$/;
+
+function normalizeIpCandidate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let candidate = raw.trim();
+  if (!candidate || candidate.length > 64) return null;
+  if (candidate.toLowerCase().startsWith("::ffff:")) {
+    candidate = candidate.slice(7);
   }
-  const realIp = headers.get("x-real-ip")?.trim();
-  if (realIp && realIp.length <= 64) {
+  if (!VALID_IP_TOKEN_REGEX.test(candidate)) return null;
+  return candidate;
+}
+
+function extractRightmostForwardedIp(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const parts = headerValue.split(",");
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const normalized = normalizeIpCandidate(parts[i]);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+/**
+ * Extracts the trusted client IP without trusting leftmost spoofable x-forwarded-for entries.
+ * Priority: x-real-ip (overwritten by Vercel at ingress) -> rightmost x-vercel-forwarded-for
+ * -> rightmost x-forwarded-for -> 127.0.0.1.
+ */
+export function extractClientIp(headers: Headers): string {
+  const realIp = normalizeIpCandidate(headers.get("x-real-ip"));
+  if (realIp) {
     return realIp;
+  }
+  const vercelForwarded = extractRightmostForwardedIp(headers.get("x-vercel-forwarded-for"));
+  if (vercelForwarded) {
+    return vercelForwarded;
+  }
+  const forwarded = extractRightmostForwardedIp(headers.get("x-forwarded-for"));
+  if (forwarded) {
+    return forwarded;
   }
   return "127.0.0.1";
 }

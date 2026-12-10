@@ -117,11 +117,12 @@ Halvera integrates modern Solana execution and verification end-to-end with **ze
    - Wave 1 quotes `USDC(S) → Token(Q)`; Wave 2 quotes `Token(Q) → USDC(S_back)` to compute exact 2-leg `RT_cost(S) = (S - S_back) / S`, piecewise-linear `S_max`, and structured `NO_ROUTES_FOUND` states.
 3. **Edge-Gated Swap Execution & Pre-Sign Transaction Verification (`POST /api/swap/order` & `POST /api/swap/execute`):**
    - `POST /api/swap/order` re-evaluates the Edge Gate server-side (rejecting `BLOCKED` orders with `409 EDGE_GATE_BLOCKED` unless `overrideBlockedGate: true` is confirmed), fetches the executable base64 `VersionedTransaction` from Jupiter Swap V2, and inspects the compiled message using `@solana/kit` (`getTransactionDecoder` + `getCompiledTransactionMessageDecoder`) in `src/lib/security/tx-verify.ts` to enforce:
-     - `feePayer === taker`
-     - Bounded slippage `[10..500 bps]`
-     - Zero unexpected third-party `SystemProgram.transfer` / `TransferWithSeed` instructions (including ALT-hidden transfer destinations)
-     - Zero `SystemProgram.assign` or SPL Token `SetAuthority` tampering targeting the taker
-   - Client signs via Wallet Standard `wallet.signTransaction(...)` and submits `{ requestId, signedTransaction }` to `POST /api/swap/execute` → Jupiter Swap V2 `/execute`.
+     - `feePayer === taker` (or explicit verified JupiterZ gasless relayer with `taker` as co-signer)
+     - Strict top-level program allowlist (Jupiter V6/Order Engine, ComputeBudget, System, SPL Token/Token-2022, ATA, Lighthouse) & bounded ComputeBudget priority fees
+     - Bounded slippage `[10..500 bps]` and `quotedSlippageBps <= slippageBps`
+     - Live quote-drift guard (`409 QUOTE_DRIFT_EXCEEDED` if `|priceImpactPct| > 15%` or `outAmount` drifts `> 5%` worse than gated ladder)
+     - Zero unexpected third-party `SystemProgram.transfer` / `CreateAccount` / `Assign` / nonce or SPL Token `Transfer` / `Approve` / `SetAuthority` / third-party `CloseAccount` tampering
+   - `POST /api/swap/order` mints a single-use, 180s HMAC-SHA256 `orderToken` bound to `(requestId, taker)`. Client signs via Wallet Standard `wallet.signTransaction(...)` and submits `{ requestId, signedTransaction, orderToken }` to `POST /api/swap/execute`, which verifies the HMAC token, blocks replays (`403`), enforces taker signature binding (`422`), and forwards to Jupiter Swap V2 `/execute`.
 4. **Helius Server-Only RPC & Solscan Verification:**
    - `src/lib/rpc.ts` uses `SOLANA_RPC_URL` strictly server-side for SPL mint decimal fallbacks (`getTokenSupply`) and signature status checks (`getSignatureStatuses`), redacting `?api-key=` from all errors.
    - Every non-fallback replay fill and every executed swap receipt links directly to `https://solscan.io/tx/<signature>`.
@@ -131,9 +132,9 @@ Halvera integrates modern Solana execution and verification end-to-end with **ze
 ## Security & Benchmark Results Summary
 
 ### Automated Test & Security Suite (`npm run test` & `npm run test:security`)
-- **Unit, Math, Fuzz & Tx Verification (`npm run test`):** **23 / 23 PASS** (`tests/math.test.ts` 15 tests including 200-scenario seeded fuzzing with 0 `NaN`/`Infinity`; `tests/tx-verify.test.ts` 8 tests validating legacy/v0 transactions and rejecting feePayer mismatch, SOL-drain transfers, oversized tips, `SystemProgram.assign`, and `SPL SetAuthority`).
-- **API & Header Security (`tests/security.test.ts`):** **8 / 8 PASS** — 100% `400 Bad Request` with **0 upstream calls** on invalid base58, path traversal (`../`), SSRF URLs, out-of-bounds `sizeUsd`, and invalid `delaySec`; per-IP sliding-window `429` + `Retry-After`; server-side `409 EDGE_GATE_BLOCKED`; `422 TX_VERIFICATION_FAILED` on mocked SOL-drain tx; production CSP (`default-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`; exact 4-route lock check.
-- **Bundle Secret Scan (`scripts/scan-bundle.ts`):** **PASS** — **0 secret leaks** across 31 production `.next/static/**` files; `.env.local` verified in `.gitignore`.
+- **Unit, Math, Fuzz & Tx Verification (`npm run test`):** **44 / 44 PASS** (`tests/math.test.ts` 23 tests including 200-scenario seeded fuzzing with 0 `NaN`/`Infinity`, non-monotonic ladder & negative-RT-cost clamps, fail-closed `UNKNOWN_AUTHORITY`, zero-lookahead 60s bar completion, and quote-token OHLCV orientation; `tests/tx-verify.test.ts` 21 tests validating legacy/v0 & gasless JupiterZ txs, HMAC `orderToken` binding/expiry/replay/taker checks, `QUOTE_DRIFT_EXCEEDED`, ComputeBudget priority-fee caps, and rejecting SOL-drain, CPI rogue-program, `SystemProgram.assign`, and SPL Token `Transfer`/`Approve`/`SetAuthority`/`CloseAccount` attacks).
+- **API & Header Security (`tests/security.test.ts`):** **14 / 14 PASS** — 100% `400 Bad Request` with **0 upstream calls** on invalid base58, non-32-byte addresses, USDC self-swaps, path traversal (`../`), SSRF URLs, out-of-bounds `sizeUsd`, and invalid `delaySec`; spoof-resistant IP rate-limiting `429` + `Retry-After`; bounded `InFlightCoalescer` & true LRU `TtlCache`; server-side `409 EDGE_GATE_BLOCKED`; `422 TX_VERIFICATION_FAILED` on mocked SOL-drain tx; production CSP (`default-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`; exact 4-route lock check.
+- **Bundle Secret Scan (`scripts/scan-bundle.ts`):** **PASS** — **0 secret leaks**, **0** `.map` files across production `.next/static/**` & `.next/chunks/**` bundles; `.env.local` verified in `.gitignore`.
 - **Dependency Audit (`npm audit --omit=dev --audit-level=high`):** **PASS** — **0 vulnerabilities**.
 - **Live Browser E2E Verification:** **0 uncaught JS errors**, **0 CSP console violations**, `<1ms` client recomputation across delay/horizon/size toggles.
 
@@ -170,7 +171,7 @@ src/
 │  ├─ jupiter.ts                  # Typed Jupiter Swap V2 client + BigInt 2-wave ladder + 429 pacing
 │  ├─ rpc.ts                      # Server-only Helius RPC helper (decimals fallback / signature status)
 │  ├─ math/{decay,sizing,guards}.ts
-│  ├─ security/{schemas,rate-limit,coalesce,tx-verify}.ts
+│  ├─ security/{schemas,rate-limit,coalesce,tx-verify,order-token}.ts
 │  └─ services/{audit-service,quote-service}.ts
 └─ components/
    └─ {SolanaProviders,Workbench,RiskStrip,DecayChart,SizingCurve,CitationTable,SwapGatePanel}.tsx

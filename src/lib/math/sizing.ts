@@ -92,16 +92,22 @@ export function computeRoundTripCost(
     throw new Error(`Return USDC base units cannot be negative, received ${sBack.toString()}`);
   }
 
+  // Cross-slot drift or RFQ skew between Wave 1 and Wave 2 can yield sBack > sIn;
+  // round-trip execution friction cannot be negative (never inflate Net_EV > Median_R).
+  if (sBack >= sIn) {
+    return 0;
+  }
+
   // Exact IEEE-754 float division when within MAX_SAFE_INTEGER (up to ~$9B USDC),
   // otherwise high-precision 1e9 BigInt scaling.
   const diff = sIn - sBack;
   const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
   if (sIn <= maxSafe && diff <= maxSafe && diff >= -maxSafe) {
-    return assertFiniteNumber(Number(diff) / Number(sIn), "rtCost");
+    return assertNonNegativeFiniteNumber(Number(diff) / Number(sIn), "rtCost");
   }
 
   const scaled = (diff * BIGINT_RATIO_PRECISION) / sIn;
-  return assertFiniteNumber(
+  return assertNonNegativeFiniteNumber(
     Number(scaled) / Number(BIGINT_RATIO_PRECISION),
     "rtCost"
   );
@@ -112,7 +118,7 @@ export function computeRoundTripCost(
  */
 export function computeNetEv(medianReturn: number, rtCost: number): number {
   const safeMedian = assertFiniteNumber(medianReturn, "medianReturn");
-  const safeRtCost = assertFiniteNumber(rtCost, "rtCost");
+  const safeRtCost = Math.max(0, assertFiniteNumber(rtCost, "rtCost"));
   return assertFiniteNumber(safeMedian - safeRtCost, "netEv");
 }
 
@@ -146,45 +152,45 @@ export function computeSmax(
     return 0;
   }
 
-  let lastProfitablePoint: { sizeUsd: number; netEv: number } | null = null;
-
+  // Extract contiguous routable prefix (stop at the first unroutable liquidity boundary)
+  const routablePrefix: Array<{ sizeUsd: number; netEv: number }> = [];
   for (let i = 0; i < sorted.length; i += 1) {
     const pt = sorted[i]!;
-
     if (!pt.routable || pt.rtCost === null || !Number.isFinite(pt.rtCost)) {
-      // Stop at the boundary of unroutable liquidity
-      return lastProfitablePoint
-        ? assertNonNegativeFiniteNumber(lastProfitablePoint.sizeUsd, "sMaxUsd")
-        : 0;
+      break;
     }
-
-    const netEv = computeNetEv(medianReturn, pt.rtCost);
-
-    if (netEv >= 0) {
-      lastProfitablePoint = { sizeUsd: pt.sizeUsd, netEv };
-      continue;
-    }
-
-    // netEv < 0 at current point
-    if (!lastProfitablePoint) {
-      // Unprofitable even at the smallest quoted size
-      return 0;
-    }
-
-    // Piecewise-linear crossing between lastProfitablePoint (netEv >= 0) and pt (netEv < 0)
-    const evSpan = lastProfitablePoint.netEv - netEv; // strictly > 0
-    if (evSpan <= 0) {
-      return assertNonNegativeFiniteNumber(lastProfitablePoint.sizeUsd, "sMaxUsd");
-    }
-    const t = lastProfitablePoint.netEv / evSpan;
-    const interpolated =
-      lastProfitablePoint.sizeUsd + t * (pt.sizeUsd - lastProfitablePoint.sizeUsd);
-    return assertNonNegativeFiniteNumber(interpolated, "sMaxUsd");
+    const netEv = computeNetEv(medianReturn, Math.max(0, pt.rtCost));
+    routablePrefix.push({ sizeUsd: pt.sizeUsd, netEv });
   }
 
-  return lastProfitablePoint
-    ? assertNonNegativeFiniteNumber(lastProfitablePoint.sizeUsd, "sMaxUsd")
-    : 0;
+  if (routablePrefix.length === 0) {
+    return 0;
+  }
+
+  // Evaluate all segments across the routable prefix so non-monotonic RFQ/AMM ladders
+  // (e.g., $2 or $250 dipping below 0 while $1,000 is profitable) still report the true
+  // largest breakeven size S_max without collapsing to $0.
+  let maxS = 0;
+  for (let i = 0; i < routablePrefix.length; i += 1) {
+    const curr = routablePrefix[i]!;
+    if (curr.netEv >= 0) {
+      maxS = Math.max(maxS, curr.sizeUsd);
+    }
+
+    if (i < routablePrefix.length - 1) {
+      const next = routablePrefix[i + 1]!;
+      if (curr.netEv >= 0 && next.netEv < 0) {
+        const evSpan = curr.netEv - next.netEv; // strictly > 0
+        if (evSpan > 0) {
+          const t = curr.netEv / evSpan;
+          const crossing = curr.sizeUsd + t * (next.sizeUsd - curr.sizeUsd);
+          maxS = Math.max(maxS, crossing);
+        }
+      }
+    }
+  }
+
+  return assertNonNegativeFiniteNumber(maxS, "sMaxUsd");
 }
 
 /**
@@ -202,13 +208,14 @@ export function interpolateRtCostAtSize(
     return { routable: false, rtCost: null, exactMatch: false };
   }
 
-  // Exact match check (within 1 cent tolerance)
+  // Exact match check (within half-cent tolerance matching 2-decimal cent rounding)
   for (let i = 0; i < sorted.length; i += 1) {
     const pt = sorted[i]!;
-    if (Math.abs(pt.sizeUsd - safeSize) < 1e-6) {
+    if (Math.abs(pt.sizeUsd - safeSize) < 0.005) {
+      const valid = pt.routable && pt.rtCost !== null && Number.isFinite(pt.rtCost);
       return {
-        routable: pt.routable && pt.rtCost !== null && Number.isFinite(pt.rtCost),
-        rtCost: pt.routable && pt.rtCost !== null && Number.isFinite(pt.rtCost) ? pt.rtCost : null,
+        routable: valid,
+        rtCost: valid ? Math.max(0, pt.rtCost!) : null,
         exactMatch: true,
       };
     }
@@ -231,7 +238,7 @@ export function interpolateRtCostAtSize(
 
   const first = routablePts[0]!;
   if (safeSize < first.sizeUsd) {
-    return { routable: true, rtCost: first.rtCost, exactMatch: false };
+    return { routable: true, rtCost: Math.max(0, first.rtCost), exactMatch: false };
   }
 
   for (let i = 0; i < routablePts.length - 1; i += 1) {
@@ -250,8 +257,10 @@ export function interpolateRtCostAtSize(
       }
       const span = right.sizeUsd - left.sizeUsd;
       const t = span > 0 ? (safeSize - left.sizeUsd) / span : 0;
-      const rtCost = assertFiniteNumber(
-        left.rtCost + t * (right.rtCost - left.rtCost),
+      const leftCost = Math.max(0, left.rtCost);
+      const rightCost = Math.max(0, right.rtCost);
+      const rtCost = assertNonNegativeFiniteNumber(
+        leftCost + t * (rightCost - leftCost),
         "interpolatedRtCost"
       );
       return { routable: true, rtCost, exactMatch: false };
@@ -267,7 +276,7 @@ export function interpolateRtCostAtSize(
     return { routable: false, rtCost: null, exactMatch: false };
   }
 
-  return { routable: true, rtCost: last.rtCost, exactMatch: false };
+  return { routable: true, rtCost: Math.max(0, last.rtCost), exactMatch: false };
 }
 
 export interface EdgeGateInput {

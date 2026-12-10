@@ -6,9 +6,43 @@ import {
 } from "./math/decay";
 import { safeFiniteNumber } from "./math/guards";
 import { normalizeSolanaMint } from "./presets";
+import { BASE58_ADDRESS_REGEX } from "./security/schemas";
 
 export const COINGECKO_PRO_BASE_URL = "https://pro-api.coingecko.com/api/v3";
 export const MAX_AUDIT_COINGECKO_CALLS = 22;
+export const SOLANA_TX_HASH_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+const COINGECKO_REQUEST_TIMEOUT_MS = 8_000;
+
+function assertValidBase58PathSegment(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!BASE58_ADDRESS_REGEX.test(trimmed)) {
+    throw new CoinGeckoApiError(
+      400,
+      label,
+      `Invalid Solana base58 identifier for ${label}`
+    );
+  }
+  return encodeURIComponent(trimmed);
+}
+
+function parseBuyCount(raw: unknown): number {
+  if (raw === Number.POSITIVE_INFINITY) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\+?\d+(?:\.\d+)?(?:e\+?\d+)?$/i.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (parsed === Number.POSITIVE_INFINITY) {
+        return Number.MAX_SAFE_INTEGER;
+      }
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return parsed;
+      }
+    }
+  }
+  return safeFiniteNumber(raw) ?? 0;
+}
 
 function assertServerOnly(): void {
   if (typeof window !== "undefined") {
@@ -43,8 +77,8 @@ export interface TokenInfoData {
     readonly info: number | null;
     readonly holders: number | null;
   } | null;
-  readonly mintAuthorityActive: boolean;
-  readonly freezeAuthorityActive: boolean;
+  readonly mintAuthorityActive: boolean | null;
+  readonly freezeAuthorityActive: boolean | null;
   readonly mintAuthorityRaw: string | null;
   readonly freezeAuthorityRaw: string | null;
   readonly holderCount: number | null;
@@ -67,7 +101,7 @@ export interface TokenPoolData {
 
 export interface PoolTradesRangeResult {
   readonly trades: readonly RawPoolTrade[];
-  readonly truncated: boolean;
+  readonly truncated?: boolean;
 }
 
 export interface LiquidityEventItem {
@@ -81,6 +115,10 @@ export interface LiquidityEventsResult {
   readonly supported: boolean;
   readonly events: readonly LiquidityEventItem[];
   readonly totalRemovedUsd: number;
+  readonly totalAddedUsd?: number;
+  readonly recentRemovedUsd?: number;
+  readonly recentAddedUsd?: number;
+  readonly truncated?: boolean;
   readonly note: string | null;
 }
 
@@ -120,25 +158,25 @@ export function parseTimestampSec(value: unknown): number | null {
   return null;
 }
 
-function parseAuthorityFlag(raw: unknown): { active: boolean; raw: string | null } {
+function parseAuthorityFlag(raw: unknown): { active: boolean | null; raw: string | null } {
   if (raw === null || raw === undefined) {
-    return { active: false, raw: null };
+    return { active: null, raw: null };
   }
   if (typeof raw === "boolean") {
     return { active: raw, raw: raw ? "yes" : "no" };
   }
   const str = String(raw).trim();
   const lower = str.toLowerCase();
+  if (lower === "" || lower === "null" || lower === "unknown") {
+    return { active: null, raw: str || null };
+  }
   if (
-    lower === "" ||
     lower === "no" ||
     lower === "false" ||
-    lower === "null" ||
     lower === "none" ||
-    lower === "revoked" ||
-    lower === "unknown"
+    lower === "revoked"
   ) {
-    return { active: false, raw: str || null };
+    return { active: false, raw: str };
   }
   // "yes", "true", or an active authority public key string
   return { active: true, raw: str };
@@ -160,6 +198,14 @@ function extractTokenPriceAndSide(
 
   const priceFrom = safeFiniteNumber(attrs.price_from_in_usd);
   const priceTo = safeFiniteNumber(attrs.price_to_in_usd);
+
+  // Reject self-swaps / wash loops and unrelated multi-token swaps
+  if (fromAddr && toAddr && fromAddr === toAddr) {
+    return { kind: "sell", priceUsd: null };
+  }
+  if ((fromAddr || toAddr) && fromAddr !== normalizedTarget && toAddr !== normalizedTarget) {
+    return { kind: "sell", priceUsd: null };
+  }
 
   if (toAddr && toAddr === normalizedTarget) {
     return { kind: "buy", priceUsd: priceTo };
@@ -220,20 +266,24 @@ export class CoinGeckoClient {
     endpointPath: string,
     opts: { allow400?: boolean; allow404?: boolean } = {}
   ): Promise<{ status: number; data: T | null }> {
-    if (this.callCount >= this.maxCalls) {
-      throw new CoinGeckoApiError(
-        429,
-        endpointPath,
-        `Internal CoinGecko call budget exceeded (${this.maxCalls} calls max)`
-      );
-    }
-
-    this.callCount += 1;
     const url = `${this.baseUrl}${endpointPath}`;
+    if (new URL(url).origin !== new URL(this.baseUrl).origin) {
+      throw new CoinGeckoApiError(400, endpointPath, "Disallowed upstream origin");
+    }
 
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      if (this.callCount >= this.maxCalls) {
+        throw new CoinGeckoApiError(
+          429,
+          endpointPath,
+          `Internal CoinGecko call budget exceeded (${this.maxCalls} calls max)`
+        );
+      }
+
+      this.callCount += 1;
+
       try {
         const res = await this.fetchImpl(url, {
           method: "GET",
@@ -242,6 +292,7 @@ export class CoinGeckoClient {
             accept: "application/json",
           },
           cache: "no-store",
+          signal: AbortSignal.timeout(COINGECKO_REQUEST_TIMEOUT_MS),
         });
 
         if (res.ok) {
@@ -254,7 +305,7 @@ export class CoinGeckoClient {
         }
 
         const retryable = res.status === 429 || res.status >= 500;
-        if (retryable && attempt < this.maxRetries) {
+        if (retryable && attempt < this.maxRetries && this.callCount < this.maxCalls) {
           const retryAfter = Number(res.headers.get("retry-after"));
           const backoffMs =
             Number.isFinite(retryAfter) && retryAfter > 0
@@ -278,7 +329,7 @@ export class CoinGeckoClient {
           throw err;
         }
         lastError = err instanceof Error ? err : new Error(String(err));
-        if (attempt < this.maxRetries) {
+        if (attempt < this.maxRetries && this.callCount < this.maxCalls) {
           await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
           continue;
         }
@@ -290,9 +341,10 @@ export class CoinGeckoClient {
 
   async getTokenInfo(mint: string): Promise<TokenInfoData | null> {
     const normalized = normalizeSolanaMint(mint);
+    const safeMint = assertValidBase58PathSegment(normalized, "mint");
     const { data } = await this.requestJson<{
       data?: { attributes?: Record<string, unknown> };
-    }>(`/onchain/networks/solana/tokens/${normalized}/info`, { allow404: true });
+    }>(`/onchain/networks/solana/tokens/${safeMint}/info`, { allow404: true });
 
     const attrs = data?.data?.attributes;
     if (!attrs) return null;
@@ -333,13 +385,14 @@ export class CoinGeckoClient {
 
   async getTokenPools(mint: string, page = 1): Promise<readonly TokenPoolData[]> {
     const normalized = normalizeSolanaMint(mint);
+    const safeMint = assertValidBase58PathSegment(normalized, "mint");
     const { data } = await this.requestJson<{
       data?: Array<{
         id?: string;
         attributes?: Record<string, unknown>;
         relationships?: Record<string, { data?: { id?: string } }>;
       }>;
-    }>(`/onchain/networks/solana/tokens/${normalized}/pools?page=${page}`, {
+    }>(`/onchain/networks/solana/tokens/${safeMint}/pools?page=${page}`, {
       allow404: true,
     });
 
@@ -353,22 +406,30 @@ export class CoinGeckoClient {
             : typeof item.id === "string"
               ? item.id.replace(/^solana_/, "")
               : null;
-        if (!addr) return null;
+        if (!addr || !BASE58_ADDRESS_REGEX.test(addr)) return null;
 
         const volObj = attrs.volume_usd as Record<string, unknown> | undefined;
         const baseRel = item.relationships?.base_token?.data?.id?.replace(/^solana_/, "") ?? null;
         const quoteRel = item.relationships?.quote_token?.data?.id?.replace(/^solana_/, "") ?? null;
         const dexRel = item.relationships?.dex?.data?.id ?? null;
 
+        const baseTokenAddress = baseRel ? normalizeSolanaMint(baseRel) : null;
+        const quoteTokenAddress = quoteRel ? normalizeSolanaMint(quoteRel) : null;
+        const isQuoteSide =
+          quoteTokenAddress === normalized && baseTokenAddress !== normalized;
+        const fallbackPoolPriceUsd = isQuoteSide
+          ? safeFiniteNumber(attrs.quote_token_price_usd) ??
+            safeFiniteNumber(attrs.base_token_price_usd)
+          : safeFiniteNumber(attrs.base_token_price_usd);
+
         return {
           address: addr,
           name: typeof attrs.name === "string" ? attrs.name : addr.slice(0, 8),
           dex: dexRel,
-          baseTokenAddress: baseRel ? normalizeSolanaMint(baseRel) : null,
-          quoteTokenAddress: quoteRel ? normalizeSolanaMint(quoteRel) : null,
+          baseTokenAddress,
+          quoteTokenAddress,
           tokenPriceUsd:
-            safeFiniteNumber(attrs.token_price_usd) ??
-            safeFiniteNumber(attrs.base_token_price_usd),
+            safeFiniteNumber(attrs.token_price_usd) ?? fallbackPoolPriceUsd,
           reserveInUsd: safeFiniteNumber(attrs.reserve_in_usd),
           fdvUsd: safeFiniteNumber(attrs.fdv_usd),
           marketCapUsd: safeFiniteNumber(attrs.market_cap_usd),
@@ -382,10 +443,11 @@ export class CoinGeckoClient {
 
   async getTopTraders(mint: string, traders = 20): Promise<readonly RawTopTrader[]> {
     const normalized = normalizeSolanaMint(mint);
+    const safeMint = assertValidBase58PathSegment(normalized, "mint");
     const clamped = Math.max(1, Math.min(50, Math.floor(traders)));
     const { data } = await this.requestJson<{
       data?: { attributes?: { traders?: Array<Record<string, unknown>> } };
-    }>(`/onchain/networks/solana/tokens/${normalized}/top_traders?traders=${clamped}`, {
+    }>(`/onchain/networks/solana/tokens/${safeMint}/top_traders?traders=${clamped}`, {
       allow400: true,
       allow404: true,
     });
@@ -393,11 +455,11 @@ export class CoinGeckoClient {
     const list = data?.data?.attributes?.traders ?? [];
     return list
       .map((item): RawTopTrader | null => {
-        const addr = typeof item.address === "string" ? item.address : null;
-        if (!addr) return null;
+        const addr = typeof item.address === "string" ? item.address.trim() : null;
+        if (!addr || !BASE58_ADDRESS_REGEX.test(addr)) return null;
         return {
           address: addr,
-          totalBuyCount: safeFiniteNumber(item.total_buy_count) ?? 0,
+          totalBuyCount: parseBuyCount(item.total_buy_count),
           totalSellCount: safeFiniteNumber(item.total_sell_count) ?? 0,
           realizedPnlUsd: safeFiniteNumber(item.realized_pnl_usd),
           unrealizedPnlUsd: safeFiniteNumber(item.unrealized_pnl_usd),
@@ -415,6 +477,8 @@ export class CoinGeckoClient {
     perPage = 100
   ): Promise<readonly RawWalletTrade[]> {
     const normalized = normalizeSolanaMint(mint);
+    assertValidBase58PathSegment(normalized, "mint");
+    const safeWallet = assertValidBase58PathSegment(walletAddress, "walletAddress");
     const qs = new URLSearchParams({
       token: normalized,
       from: String(Math.floor(fromSec)),
@@ -423,7 +487,7 @@ export class CoinGeckoClient {
     });
     const { data } = await this.requestJson<{
       data?: Array<{ attributes?: Record<string, unknown> }>;
-    }>(`/onchain/networks/solana/wallets/${walletAddress}/trades?${qs.toString()}`, {
+    }>(`/onchain/networks/solana/wallets/${safeWallet}/trades?${qs.toString()}`, {
       allow404: true,
     });
 
@@ -434,9 +498,13 @@ export class CoinGeckoClient {
       if (!attrs) continue;
 
       const ts = parseTimestampSec(attrs.block_timestamp);
-      const txHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash : "";
-      const poolAddress =
-        typeof attrs.pool_address === "string" ? attrs.pool_address : "";
+      const rawTxHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash.trim() : "";
+      const txHash = SOLANA_TX_HASH_REGEX.test(rawTxHash) ? rawTxHash : "";
+      const rawPoolAddress =
+        typeof attrs.pool_address === "string" ? attrs.pool_address.trim() : "";
+      const poolAddress = BASE58_ADDRESS_REGEX.test(rawPoolAddress)
+        ? rawPoolAddress
+        : "";
       const { kind, priceUsd } = extractTokenPriceAndSide(attrs, normalized);
       const volumeUsd = safeFiniteNumber(attrs.volume_in_usd) ?? 0;
 
@@ -461,12 +529,13 @@ export class CoinGeckoClient {
     minVolumeUsd = 500
   ): Promise<readonly RawWalletTrade[]> {
     const normalized = normalizeSolanaMint(targetMint);
+    const safePool = assertValidBase58PathSegment(poolAddress, "poolAddress");
     const qs = new URLSearchParams({
       trade_volume_in_usd_greater_than: String(Math.max(0, Math.floor(minVolumeUsd))),
     });
     const { data } = await this.requestJson<{
       data?: Array<{ attributes?: Record<string, unknown> }>;
-    }>(`/onchain/networks/solana/pools/${poolAddress}/trades?${qs.toString()}`, {
+    }>(`/onchain/networks/solana/pools/${safePool}/trades?${qs.toString()}`, {
       allow404: true,
     });
 
@@ -476,9 +545,11 @@ export class CoinGeckoClient {
       const attrs = row.attributes;
       if (!attrs) continue;
       const ts = parseTimestampSec(attrs.block_timestamp);
-      const txHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash : "";
-      const wallet =
-        typeof attrs.tx_from_address === "string" ? attrs.tx_from_address : "";
+      const rawTxHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash.trim() : "";
+      const txHash = SOLANA_TX_HASH_REGEX.test(rawTxHash) ? rawTxHash : "";
+      const rawWallet =
+        typeof attrs.tx_from_address === "string" ? attrs.tx_from_address.trim() : "";
+      const wallet = BASE58_ADDRESS_REGEX.test(rawWallet) ? rawWallet : "";
       const { kind, priceUsd } = extractTokenPriceAndSide(attrs, normalized);
       const volumeUsd = safeFiniteNumber(attrs.volume_in_usd) ?? 0;
       if (ts === null || !txHash || !wallet) continue;
@@ -504,6 +575,7 @@ export class CoinGeckoClient {
     toSec: number,
     perPage = 300
   ): Promise<PoolTradesRangeResult> {
+    const safePool = assertValidBase58PathSegment(poolAddress, "poolAddress");
     const clampedPerPage = Math.max(1, Math.min(300, perPage));
     const qs = new URLSearchParams({
       from: String(Math.floor(fromSec)),
@@ -514,7 +586,7 @@ export class CoinGeckoClient {
     const { data } = await this.requestJson<{
       data?: Array<{ attributes?: Record<string, unknown> }>;
       meta?: { next_cursor?: string | null };
-    }>(`/onchain/networks/solana/pools/${poolAddress}/trades/range?${qs.toString()}`, {
+    }>(`/onchain/networks/solana/pools/${safePool}/trades/range?${qs.toString()}`, {
       allow404: true,
     });
 
@@ -527,7 +599,8 @@ export class CoinGeckoClient {
       const attrs = row.attributes;
       if (!attrs) continue;
       const ts = parseTimestampSec(attrs.block_timestamp);
-      const txHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash : "";
+      const rawTxHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash.trim() : "";
+      const txHash = SOLANA_TX_HASH_REGEX.test(rawTxHash) ? rawTxHash : "";
       const { kind, priceUsd } = extractTokenPriceAndSide(attrs, targetMint);
       if (ts === null || !txHash || priceUsd === null || priceUsd <= 0) continue;
 
@@ -545,8 +618,9 @@ export class CoinGeckoClient {
 
   async getPoolOhlcvMinute(
     poolAddress: string,
-    options: { limit?: number; beforeTimestamp?: number; token?: "base" | "quote" } = {}
+    options: { limit?: number; beforeTimestamp?: number; token?: "base" | "quote" | string } = {}
   ): Promise<readonly OhlcvCandle[]> {
+    const safePool = assertValidBase58PathSegment(poolAddress, "poolAddress");
     const qs = new URLSearchParams({
       aggregate: "1",
       limit: String(Math.max(1, Math.min(1000, options.limit ?? 1000))),
@@ -555,12 +629,20 @@ export class CoinGeckoClient {
       qs.set("before_timestamp", String(Math.floor(options.beforeTimestamp)));
     }
     if (options.token) {
-      qs.set("token", options.token);
+      const tokenParam = options.token.trim();
+      if (
+        tokenParam === "base" ||
+        tokenParam === "quote" ||
+        BASE58_ADDRESS_REGEX.test(tokenParam)
+      ) {
+        qs.set("token", tokenParam);
+      }
     }
 
     const { data } = await this.requestJson<{
       data?: { attributes?: { ohlcv_list?: Array<unknown[]> } };
-    }>(`/onchain/networks/solana/pools/${poolAddress}/ohlcv/minute?${qs.toString()}`, {
+    }>(`/onchain/networks/solana/pools/${safePool}/ohlcv/minute?${qs.toString()}`, {
+      allow400: true,
       allow404: true,
     });
 
@@ -593,10 +675,15 @@ export class CoinGeckoClient {
     return candles;
   }
 
-  async getPoolLiquidityEvents(poolAddress: string): Promise<LiquidityEventsResult> {
+  async getPoolLiquidityEvents(
+    poolAddress: string,
+    nowSec = Math.floor(Date.now() / 1000)
+  ): Promise<LiquidityEventsResult> {
+    const safePool = assertValidBase58PathSegment(poolAddress, "poolAddress");
     const { status, data } = await this.requestJson<{
       data?: Array<{ attributes?: Record<string, unknown> }>;
-    }>(`/onchain/networks/solana/pools/${poolAddress}/liquidity_events`, {
+      meta?: { next_cursor?: string | null };
+    }>(`/onchain/networks/solana/pools/${safePool}/liquidity_events`, {
       allow400: true,
       allow404: true,
     });
@@ -606,13 +693,21 @@ export class CoinGeckoClient {
         supported: false,
         events: [],
         totalRemovedUsd: 0,
+        totalAddedUsd: 0,
+        recentRemovedUsd: 0,
+        recentAddedUsd: 0,
+        truncated: false,
         note: "Liquidity events are not tracked by CoinGecko for this Solana pool/DEX.",
       };
     }
 
     const rows = data.data ?? [];
     const events: LiquidityEventItem[] = [];
+    const recentCutoffSec = nowSec - 86_400;
     let totalRemovedUsd = 0;
+    let totalAddedUsd = 0;
+    let recentRemovedUsd = 0;
+    let recentAddedUsd = 0;
 
     for (const row of rows) {
       const attrs = row.attributes;
@@ -621,14 +716,25 @@ export class CoinGeckoClient {
       const amountUsd =
         safeFiniteNumber(attrs.amount_in_usd) ??
         safeFiniteNumber(attrs.volume_in_usd);
+      const blockTimestamp = parseTimestampSec(attrs.block_timestamp);
+      const isRecent = blockTimestamp === null || blockTimestamp >= recentCutoffSec;
+
       if (kind.includes("remove") || kind.includes("withdraw") || kind.includes("burn")) {
         if (amountUsd !== null && amountUsd > 0) {
           totalRemovedUsd += amountUsd;
+          if (isRecent) recentRemovedUsd += amountUsd;
+        }
+      } else if (kind.includes("add") || kind.includes("deposit") || kind.includes("mint")) {
+        if (amountUsd !== null && amountUsd > 0) {
+          totalAddedUsd += amountUsd;
+          if (isRecent) recentAddedUsd += amountUsd;
         }
       }
+
+      const rawTxHash = typeof attrs.tx_hash === "string" ? attrs.tx_hash.trim() : null;
       events.push({
-        txHash: typeof attrs.tx_hash === "string" ? attrs.tx_hash : null,
-        blockTimestamp: parseTimestampSec(attrs.block_timestamp),
+        txHash: rawTxHash && SOLANA_TX_HASH_REGEX.test(rawTxHash) ? rawTxHash : null,
+        blockTimestamp,
         kind,
         amountUsd,
       });
@@ -638,12 +744,17 @@ export class CoinGeckoClient {
       supported: true,
       events,
       totalRemovedUsd,
+      totalAddedUsd,
+      recentRemovedUsd,
+      recentAddedUsd,
+      truncated: Boolean(data.meta?.next_cursor),
       note: null,
     };
   }
 
   async getTopHolders(mint: string): Promise<TopHoldersResult> {
     const normalized = normalizeSolanaMint(mint);
+    const safeMint = assertValidBase58PathSegment(normalized, "mint");
     const { data } = await this.requestJson<{
       data?: {
         attributes?: {
@@ -651,7 +762,7 @@ export class CoinGeckoClient {
           holders?: Array<Record<string, unknown>>;
         };
       };
-    }>(`/onchain/networks/solana/tokens/${normalized}/top_holders`, {
+    }>(`/onchain/networks/solana/tokens/${safeMint}/top_holders`, {
       allow400: true,
       allow404: true,
     });
@@ -665,8 +776,8 @@ export class CoinGeckoClient {
 
     for (let i = 0; i < rawHolders.length; i += 1) {
       const h = rawHolders[i]!;
-      const address = typeof h.address === "string" ? h.address : "";
-      if (!address) continue;
+      const address = typeof h.address === "string" ? h.address.trim() : "";
+      if (!address || !BASE58_ADDRESS_REGEX.test(address)) continue;
       const rank = safeFiniteNumber(h.rank) ?? i + 1;
       const pct = safeFiniteNumber(h.percentage);
       if (rank <= 10 && pct !== null) {

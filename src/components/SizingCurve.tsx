@@ -1,9 +1,14 @@
 "use client";
 
-import { AlertOctagon, Scale } from "lucide-react";
+import { AlertOctagon, ExternalLink, Scale } from "lucide-react";
 import { useMemo } from "react";
 import type { EdgeGateEvaluation, QuoteLadderPoint } from "@/lib/math/sizing";
-import type { ExecutableDelaySec, HoldHorizon } from "@/lib/presets";
+import {
+  COINGECKO_ATTRIBUTION_TEXT,
+  COINGECKO_ATTRIBUTION_URL,
+  type ExecutableDelaySec,
+  type HoldHorizon,
+} from "@/lib/presets";
 
 interface SizingCurveProps {
   readonly ladder: readonly QuoteLadderPoint[];
@@ -65,12 +70,12 @@ export function SizingCurve({
 
     const minSize = Math.min(250, userSizeUsd, ...(routablePoints.map((p) => p.sizeUsd)));
     const maxSize = Math.max(50_000, userSizeUsd, ...(routablePoints.map((p) => p.sizeUsd)));
-    const logMin = Math.log10(Math.max(10, minSize));
+    const logMin = Math.log10(Math.max(1, minSize));
     const logMax = Math.log10(Math.max(minSize * 2, maxSize));
     const logSpan = Math.max(0.1, logMax - logMin);
 
     const toX = (s: number) =>
-      padLeft + ((Math.log10(Math.max(10, s)) - logMin) / logSpan) * innerW;
+      padLeft + ((Math.log10(Math.max(1, s)) - logMin) / logSpan) * innerW;
 
     const rtCosts = routablePoints.map((p) => p.rtCost);
     const yCandidates = [0, 0.01, ...rtCosts];
@@ -329,7 +334,7 @@ export function SizingCurve({
           </thead>
           <tbody>
             {sortedLadder.map((pt) => {
-              const isUserSize = Math.abs(pt.sizeUsd - userSizeUsd) < 1;
+              const isUserSize = Math.abs(pt.sizeUsd - userSizeUsd) < 0.005;
               const netEv =
                 pt.routable && pt.rtCost !== null && medianReturn !== null
                   ? medianReturn - pt.rtCost
@@ -379,6 +384,20 @@ export function SizingCurve({
             })}
           </tbody>
         </table>
+      </div>
+
+      {/* Mandatory CoinGecko Attribution inside chart card */}
+      <div className="mt-2.5 flex items-center justify-between border-t border-slate-800/70 pt-2 text-[11px] text-slate-400">
+        <span>2-leg Jupiter V2 RT slippage vs. CoinGecko delayed edge</span>
+        <a
+          href={COINGECKO_ATTRIBUTION_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 font-medium text-emerald-400 hover:text-emerald-300"
+        >
+          <span>{COINGECKO_ATTRIBUTION_TEXT}</span>
+          <ExternalLink className="h-3 w-3" />
+        </a>
       </div>
     </section>
   );

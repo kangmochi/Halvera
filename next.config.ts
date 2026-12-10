@@ -28,7 +28,7 @@ export function buildContentSecurityPolicy(production = isProd): string {
 }
 
 export function getSecurityHeaders(production = isProd) {
-  return [
+  const headers = [
     {
       key: "Content-Security-Policy",
       value: buildContentSecurityPolicy(production),
@@ -49,11 +49,25 @@ export function getSecurityHeaders(production = isProd) {
       key: "Permissions-Policy",
       value: "camera=(), microphone=(), geolocation=()",
     },
+    {
+      key: "Cross-Origin-Opener-Policy",
+      value: "same-origin-allow-popups",
+    },
   ];
+
+  if (production) {
+    headers.push({
+      key: "Strict-Transport-Security",
+      value: "max-age=63072000; includeSubDomains; preload",
+    });
+  }
+
+  return headers;
 }
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  productionBrowserSourceMaps: false,
   reactStrictMode: true,
   async headers() {
     return [

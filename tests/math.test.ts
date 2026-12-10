@@ -50,6 +50,15 @@ import {
   swapExecuteBodySchema,
   swapOrderBodySchema,
 } from "../src/lib/security/schemas";
+import { CoinGeckoApiError, CoinGeckoClient } from "../src/lib/coingecko";
+import {
+  auditResponseCache,
+  runTokenAudit,
+} from "../src/lib/services/audit-service";
+import {
+  quoteCurveCache,
+  runQuoteCurve,
+} from "../src/lib/services/quote-service";
 
 const BASE_TS = 1_765_300_000; // Dec 2025/2026 epoch seconds
 const NOW_TS = BASE_TS + 20_000;
@@ -810,5 +819,449 @@ describe("security primitives — schemas, sliding rate limiter, coalescer & TTL
     expect(cache.get("a", 1050)).toEqual({ value: "valA", stale: false });
     expect(cache.get("a", 1150)).toEqual({ value: "valA", stale: true });
     expect(cache.get("a", 1250)).toBeNull();
+  });
+});
+
+describe("Stage 2 quant & data-integrity regressions (V-C4, V-H2, V-H9..H11, V-M5, V-M8..M10, V-L6)", () => {
+  it("V-H9: clamps negative 2-wave rtCost (sBack > sIn) to 0 so Net_EV never exceeds Median_R", () => {
+    expect(computeRoundTripCost(1_000_000_000n, 1_012_000_000n)).toBe(0);
+    expect(computeNetEv(0.001, -0.012)).toBeCloseTo(0.001, 10);
+
+    const driftedLadder: QuoteLadderPoint[] = [
+      { sizeUsd: 250, routable: true, rtCost: -0.012 },
+      { sizeUsd: 1_000, routable: true, rtCost: -0.008 },
+      { sizeUsd: 5_000, routable: true, rtCost: 0.005 },
+    ];
+    // Thin +0.10% edge must stay WARN (not falsely inflated to +1.30% OPEN!)
+    const gate = evaluateEdgeGate({
+      medianReturn: 0.001,
+      sampleSize: 5,
+      userSizeUsd: 1_000,
+      ladder: driftedLadder,
+    });
+    expect(gate.rtCost).toBe(0);
+    expect(gate.netEv).toBeCloseTo(0.001, 10);
+    expect(gate.state).toBe("WARN");
+    expect(gate.flags).toContain("THIN_MARGIN");
+  });
+
+  it("V-H10 & V-M5: non-monotonic quote ladders preserve true S_max while blocking unprofitable dips, with cent-level exact match", () => {
+    // $2 AMM dust & $250 have higher RT cost than $1,000 RFQ
+    const nonMonotonicLadder: QuoteLadderPoint[] = [
+      { sizeUsd: 2, routable: true, rtCost: 0.0068 },
+      { sizeUsd: 250, routable: true, rtCost: 0.0021 },
+      { sizeUsd: 1_000, routable: true, rtCost: 0.0009 },
+      { sizeUsd: 5_000, routable: true, rtCost: 0.010 },
+    ];
+
+    // Median_R = 0.0065 (+0.65%): $2 is unprofitable (-0.03%), $250 (+0.44%), $1000 (+0.56%), $5000 (-0.35%)
+    const sMax = computeSmax(0.0065, nonMonotonicLadder);
+    expect(sMax).toBeGreaterThan(3_000);
+    expect(sMax).toBeLessThan(4_000);
+
+    // $1,000 is genuinely profitable (+0.56% > +0.50%) -> OPEN
+    const gate1k = evaluateEdgeGate({
+      medianReturn: 0.0065,
+      sampleSize: 5,
+      userSizeUsd: 1_000,
+      ladder: nonMonotonicLadder,
+    });
+    expect(gate1k.state).toBe("OPEN");
+
+    // $2 sits inside the unprofitable dust dip -> still BLOCKED via NEGATIVE_NET_EV
+    const gate2 = evaluateEdgeGate({
+      medianReturn: 0.0065,
+      sampleSize: 5,
+      userSizeUsd: 2,
+      ladder: nonMonotonicLadder,
+    });
+    expect(gate2.state).toBe("BLOCKED");
+    expect(gate2.flags).toContain("NEGATIVE_NET_EV");
+
+    // Cent-level exact match (< 0.005)
+    expect(interpolateRtCostAtSize(1_000.004, nonMonotonicLadder).exactMatch).toBe(true);
+  });
+
+  it("V-H11 & V-M10: rejects pre-buy/trading-halt stale OHLCV candles and classifies Infinity buyCount as MEV bot", () => {
+    const T = BASE_TS;
+    // Only candles at T-30m (pre-buy) and T (anchor minute), followed by a 45-minute trading halt
+    const haltedCandles: OhlcvCandle[] = [
+      { timestamp: Math.floor(T / 60) * 60 - 1800, open: 0.5, high: 0.5, low: 0.5, close: 0.5, volume: 1000 },
+      { timestamp: Math.floor(T / 60) * 60, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1000 },
+      { timestamp: Math.floor(T / 60) * 60 + 2700, open: 0.1, high: 0.1, low: 0.1, close: 0.1, volume: 1000 },
+    ];
+
+    const evt: EventReplayInput = {
+      event: {
+        eventId: "halt1",
+        walletAddress: "Trader1",
+        txHash: "txHalt0",
+        blockTimestamp: T,
+        poolAddress: "PoolHalt",
+        anchorPriceUsd: 1.0,
+        volumeUsd: 1000,
+      },
+      rangeTrades: [],
+      ohlcvCandles: haltedCandles,
+    };
+
+    const fills = replayEventFills(evt);
+    // +5m (T+300s) is 300s after anchor candle (>180s entry lookback) -> null, not stale anchor price
+    expect(fills[300].priceUsd).toBeNull();
+    expect(fills[300].source).toBeNull();
+
+    // +15m exit (T+900s) cannot collapse back onto the T anchor candle -> missing_exit
+    const curve15m = computeDecayCurve([evt], "15m", T + 3600);
+    expect(curve15m.events[0]?.horizonStatus).toBe("missing_exit");
+    expect(curve15m.realizedEventCount).toBe(0);
+
+    // Pre-buy lookback rejected when minCandleTimestampSec is provided
+    expect(findOhlcvCloseAt(haltedCandles, T - 600, 3600, 60, Math.floor(T / 60) * 60)).toBeNull();
+
+    // Infinity buyCount excluded as MEV bot
+    const classified = classifyTopTraders([
+      { address: "InfBot1111111111111111111111111111111111111", totalBuyCount: Number.POSITIVE_INFINITY },
+    ]);
+    expect(classified.excludedBotCount).toBe(1);
+    expect(classified.eligibleTraders).toHaveLength(0);
+  });
+
+  it("V-C4, V-H2, V-M8, V-M9 & V-H11: enforces base58 path validation, quote-token OHLCV orientation, lazy fallback, and 100% LP rug detection", async () => {
+    const cg = new CoinGeckoClient({ apiKey: "test-key", fetchImpl: fetch });
+    await expect(cg.getTokenInfo("../admin")).rejects.toBeInstanceOf(CoinGeckoApiError);
+    await expect(cg.getPoolOhlcvMinute("bad/pool?x=1")).rejects.toBeInstanceOf(CoinGeckoApiError);
+
+    const mint = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm";
+    const pool = "EP2ib6dYdEeqD8MfE2ezHCxX3kP3K2eLKkirfPm5eyMx";
+    const trader = "DcgVuxrYHCZQUtLgYSddqL12FKYa2qnWcGGyb1H79thc";
+    const validSig = "5".repeat(88);
+    const nowSec = 1_765_400_000;
+    const buyTs = nowSec - 7200; // 2h ago
+    const seenUrls: string[] = [];
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      const ok = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+
+      if (url.includes(`/tokens/${mint}/info`)) {
+        return ok({ data: { attributes: { name: "QuoteToken", symbol: "QTK", decimals: 6 } } });
+      }
+      if (url.includes(`/tokens/${mint}/pools`)) {
+        return ok({
+          data: [
+            {
+              id: `solana_${pool}`,
+              attributes: {
+                address: pool,
+                name: "SOL / QTK",
+                base_token_price_usd: "200.0",
+                quote_token_price_usd: "0.02",
+                reserve_in_usd: "0", // 100% LP rug!
+              },
+              relationships: {
+                base_token: { data: { id: "solana_So11111111111111111111111111111111111111112" } },
+                quote_token: { data: { id: `solana_${mint}` } },
+                dex: { data: { id: "raydium" } },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes(`/tokens/${mint}/top_traders`)) {
+        return ok({
+          data: {
+            attributes: {
+              traders: [
+                { address: trader, total_buy_count: 10, realized_pnl_usd: "500" },
+                { address: "Bot1nf1111111111111111111111111111111111111", total_buy_count: "1e400" },
+              ],
+            },
+          },
+        });
+      }
+      if (url.includes(`/tokens/${mint}/top_holders`)) {
+        return ok({ data: { attributes: { holders: [] } } });
+      }
+      if (url.includes(`/wallets/${trader}/trades`)) {
+        return ok({
+          data: [
+            {
+              attributes: {
+                block_timestamp: buyTs,
+                tx_hash: validSig,
+                pool_address: pool,
+                from_token_address: "So11111111111111111111111111111111111111112",
+                to_token_address: mint,
+                price_from_in_usd: "200",
+                price_to_in_usd: "0.02",
+                volume_in_usd: "500",
+                is_anomalous: false,
+              },
+            },
+            // Unrelated token swap must be dropped by V-M9
+            {
+              attributes: {
+                block_timestamp: buyTs - 60,
+                tx_hash: "6".repeat(88),
+                pool_address: pool,
+                from_token_address: "So11111111111111111111111111111111111111112",
+                to_token_address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                price_from_in_usd: "200",
+                price_to_in_usd: "1.0",
+                volume_in_usd: "1000",
+                kind: "buy",
+                is_anomalous: false,
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes(`/pools/${pool}/trades/range`)) {
+        return ok({ data: [] });
+      }
+      if (url.includes(`/pools/${pool}/ohlcv/minute`)) {
+        const startMin = Math.floor((buyTs - 600) / 60) * 60;
+        const ohlcv_list = Array.from({ length: 180 }, (_, idx) => [
+          startMin + idx * 60,
+          0.02,
+          0.021,
+          0.019,
+          0.0205,
+          1000,
+        ]);
+        return ok({ data: { attributes: { ohlcv_list } } });
+      }
+      if (url.includes(`/pools/${pool}/liquidity_events`)) {
+        return ok({
+          data: [
+            {
+              attributes: {
+                kind: "remove",
+                amount_in_usd: "250000",
+                block_timestamp: nowSec - 600,
+                tx_hash: validSig,
+              },
+            },
+          ],
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    auditResponseCache.clear();
+    const prevCgKey = process.env.COINGECKO_PRO_API_KEY;
+    process.env.COINGECKO_PRO_API_KEY = "test-key";
+    try {
+      const audit = await runTokenAudit(mint, "1h", {
+        fetchImpl: mockFetch,
+        bypassCache: true,
+        nowSec,
+      });
+
+      // V-C4: quote_token pool must request token=quote and use quote_token_price_usd ($0.02, not $200)
+      expect(audit.primaryPool?.tokenPriceUsd).toBeCloseTo(0.02, 6);
+      const ohlcvUrl = seenUrls.find((u) => u.includes("/ohlcv/minute"));
+      expect(ohlcvUrl).toContain("token=quote");
+
+      // V-H11: lazy pool fallback NOT fired on normal active-trader path
+      expect(seenUrls.some((u) => u.includes(`/pools/${pool}/trades?`))).toBe(false);
+
+      // V-M8: 100% LP rug (reserveUsd === 0 with net removal > 0) triggers critical LP drain
+      expect(audit.risk.lpDrainPct).toBe(100);
+      expect(audit.risk.recentLpDrainDetected).toBe(true);
+
+      // V-M10: "1e400" total_buy_count excluded as MEV bot
+      expect(audit.traderAudit.excludedBotCount).toBe(1);
+    } finally {
+      if (prevCgKey === undefined) delete process.env.COINGECKO_PRO_API_KEY;
+      else process.env.COINGECKO_PRO_API_KEY = prevCgKey;
+    }
+  });
+
+  it("V-L6: quoteCurveCache reuses warm standard-ladder entry across $1,000 and $250", async () => {
+    const mint = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm";
+    quoteCurveCache.clear();
+    let fetchCalls = 0;
+
+    const mockJupFetch: typeof fetch = async (input) => {
+      fetchCalls += 1;
+      const u = new URL(String(input));
+      const amount = BigInt(u.searchParams.get("amount") ?? "1000000");
+      const outAmount = ((amount * 995n) / 1000n).toString();
+      return new Response(
+        JSON.stringify({
+          inputMint: u.searchParams.get("inputMint"),
+          outputMint: u.searchParams.get("outputMint"),
+          inAmount: amount.toString(),
+          outAmount,
+          slippageBps: 50,
+          priceImpactPct: "0.005",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    const prevJupKey = process.env.JUPITER_API_KEY;
+    process.env.JUPITER_API_KEY = "test-jup-key";
+    try {
+      const first = await runQuoteCurve(mint, 1_000, 50, { fetchImpl: mockJupFetch });
+      expect(first.meta.cached).toBe(false);
+      expect(fetchCalls).toBe(10);
+
+      const second = await runQuoteCurve(mint, 250, 50, { fetchImpl: mockJupFetch });
+      expect(second.meta.cached).toBe(true);
+      expect(second.meta.jupiterCalls).toBe(0);
+      expect(second.userSizeUsd).toBe(250);
+      expect(fetchCalls).toBe(10);
+    } finally {
+      if (prevJupKey === undefined) delete process.env.JUPITER_API_KEY;
+      else process.env.JUPITER_API_KEY = prevJupKey;
+    }
+  });
+});
+
+describe("Stage 3 quick polish regressions (GAP-3, GAP-4, GAP-6, GAP-8, GAP-10)", () => {
+  it("GAP-3: fails closed on null/unknown mint & freeze authorities with UNKNOWN_AUTHORITY WARN", () => {
+    const evalUnknown = evaluateTokenRisk({
+      mintAuthorityActive: null,
+      freezeAuthorityActive: null,
+      recentLpDrainDetected: false,
+    });
+    expect(evalUnknown.hasElevatedRisk).toBe(true);
+    expect(evalUnknown.hasCriticalRisk).toBe(false);
+    expect(evalUnknown.flags).toContain("UNKNOWN_AUTHORITY");
+
+    const gate = evaluateEdgeGate({
+      medianReturn: 0.04,
+      sampleSize: 5,
+      userSizeUsd: 1_000,
+      ladder: [{ sizeUsd: 1_000, routable: true, rtCost: 0.005 }],
+      risk: {
+        mintAuthorityActive: false,
+        freezeAuthorityActive: null,
+        recentLpDrainDetected: false,
+      },
+    });
+    expect(gate.state).toBe("WARN");
+    expect(gate.flags).toContain("UNKNOWN_AUTHORITY");
+  });
+
+  it("GAP-4 & GAP-10: enforces 60s exit-bar completion, zero-lookahead candle.open, and overflow-safe computeMedian", () => {
+    const barStart = Math.floor(BASE_TS / 60) * 60;
+    const candle: OhlcvCandle = {
+      timestamp: barStart,
+      open: 1.0,
+      high: 1.5,
+      low: 0.9,
+      close: 1.4,
+      volume: 5000,
+    };
+
+    // Inside open bar [barStart, barStart + 60) -> uses candle.open (1.0), not future candle.close (1.4)
+    expect(findOhlcvCloseAt([candle], barStart + 15)?.priceUsd).toBe(1.0);
+    // Once bar is closed (target >= barStart + 60) -> uses candle.close (1.4)
+    expect(findOhlcvCloseAt([candle], barStart + 60)?.priceUsd).toBe(1.4);
+
+    // Exit bar still in progress (exitTargetTs <= now < exitTargetTs + 60) -> marked "Open"
+    const evt: EventReplayInput = {
+      event: {
+        eventId: "inProgressExit",
+        walletAddress: "T1",
+        txHash: "txInProg",
+        blockTimestamp: barStart,
+        poolAddress: "Pool1",
+        anchorPriceUsd: 1.0,
+        volumeUsd: 500,
+      },
+      rangeTrades: [],
+      ohlcvCandles: makeCandles(barStart, 20, () => 1.1),
+    };
+    const curveNotClosed = computeDecayCurve([evt], "15m", barStart + 900 + 30);
+    expect(curveNotClosed.events[0]?.horizonStatus).toBe("open");
+    expect(curveNotClosed.realizedEventCount).toBe(0);
+
+    const curveClosed = computeDecayCurve([evt], "15m", barStart + 900 + 60);
+    expect(curveClosed.events[0]?.horizonStatus).toBe("realized");
+    expect(curveClosed.realizedEventCount).toBe(1);
+
+    // GAP-10: overflow-safe median near Number.MAX_VALUE
+    const nearMax = Number.MAX_VALUE * 0.75;
+    expect(computeMedian([nearMax, nearMax])).toBe(nearMax);
+  });
+
+  it("GAP-6 & GAP-8: counts physical HTTP retries in CoinGeckoClient, exposes liquidity truncated flag, and flags >24h stale topHolders", async () => {
+    let attempts = 0;
+    const retryFetch: typeof fetch = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response(JSON.stringify({ error: "rate limited" }), {
+          status: 429,
+          headers: { "retry-after": "0.01" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          data: [],
+          meta: { next_cursor: "cursor_next_page" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    const cg = new CoinGeckoClient({
+      apiKey: "test-key",
+      maxCalls: 3,
+      maxRetries: 2,
+      fetchImpl: retryFetch,
+    });
+    const liq = await cg.getPoolLiquidityEvents(
+      "EP2ib6dYdEeqD8MfE2ezHCxX3kP3K2eLKkirfPm5eyMx"
+    );
+    expect(attempts).toBe(2);
+    expect(cg.callsUsed).toBe(2); // Physical HTTP attempts counted!
+    expect(liq.truncated).toBe(true);
+
+    // Verify staleData (>24h topHolders.lastUpdatedAt) & null authorities when tokenInfo is 404
+    const mint = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm";
+    const nowSec = 1_765_500_000;
+    const staleIso = new Date((nowSec - 100_000) * 1000).toISOString();
+    const staleFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/info")) return new Response("Not Found", { status: 404 });
+      if (url.includes("/top_holders")) {
+        return new Response(
+          JSON.stringify({ data: { attributes: { last_updated_at: staleIso, holders: [] } } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    auditResponseCache.clear();
+    const prevCgKey = process.env.COINGECKO_PRO_API_KEY;
+    process.env.COINGECKO_PRO_API_KEY = "test-key";
+    try {
+      const audit = await runTokenAudit(mint, "1h", {
+        fetchImpl: staleFetch,
+        bypassCache: true,
+        nowSec,
+      });
+      expect(audit.token.mintAuthorityActive).toBeNull();
+      expect(audit.token.freezeAuthorityActive).toBeNull();
+      expect(audit.risk.mintAuthorityActive).toBeNull();
+      expect(audit.risk.freezeAuthorityActive).toBeNull();
+      expect(audit.risk.staleData).toBe(true);
+    } finally {
+      if (prevCgKey === undefined) delete process.env.COINGECKO_PRO_API_KEY;
+      else process.env.COINGECKO_PRO_API_KEY = prevCgKey;
+    }
   });
 });
