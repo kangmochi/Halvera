@@ -17,8 +17,7 @@ interface SizingCurveProps {
 
 function formatUsd(val: number): string {
   if (!Number.isFinite(val)) return "$0";
-  if (val >= 1_000) return `$${Math.round(val).toLocaleString("en-US")}`;
-  return `$${val.toFixed(0)}`;
+  return `$${Math.floor(val).toLocaleString("en-US")}`;
 }
 
 function formatPct(val: number | null): string {
