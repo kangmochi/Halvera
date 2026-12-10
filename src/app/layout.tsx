@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { SolanaProviders } from "@/components/SolanaProviders";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -14,8 +15,8 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="dark">
-      <body className="min-h-screen bg-[#070a0f] text-slate-200 antialiased">
-        {children}
+      <body className="min-h-screen bg-[#06090e] text-slate-200 antialiased">
+        <SolanaProviders>{children}</SolanaProviders>
       </body>
     </html>
   );

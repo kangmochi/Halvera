@@ -24,7 +24,10 @@ import {
 } from "../math/decay";
 import { type TokenRiskAssessment } from "../math/guards";
 import {
+  COINGECKO_ATTRIBUTION_TEXT,
+  COINGECKO_ATTRIBUTION_URL,
   findPresetByMint,
+  HALVERA_DISCLAIMER,
   normalizeSolanaMint,
   type HoldHorizon,
 } from "../presets";
@@ -34,10 +37,7 @@ import { globalCoalescer, TtlCache } from "../security/coalesce";
 export const AUDIT_CACHE_TTL_MS = 60_000;
 export const AUDIT_CACHE_SWR_MS = 300_000;
 
-export const COINGECKO_ATTRIBUTION_TEXT = "Data by Coingecko API" as const;
-export const COINGECKO_ATTRIBUTION_URL = "https://www.coingecko.com/en/api" as const;
-export const HALVERA_DISCLAIMER =
-  "Data by Coingecko API. Alpha-decay curves, MEV/bot exclusions, max profitable size (S_max), and Edge Gate states are deterministic computations by Halvera on CoinGecko API & Jupiter data — not CoinGecko API fields or financial advice." as const;
+export { COINGECKO_ATTRIBUTION_TEXT, COINGECKO_ATTRIBUTION_URL, HALVERA_DISCLAIMER };
 
 export type AuditAnchorMode = "top_traders_30d" | "pool_whale_flow_24h" | "none";
 

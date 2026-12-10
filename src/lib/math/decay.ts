@@ -322,19 +322,31 @@ export function selectQualifyingBuyEvents(
   };
 }
 
+const sortedOhlcvCache = new WeakMap<
+  readonly OhlcvCandle[],
+  readonly OhlcvCandle[]
+>();
+
 /**
  * Ensures OHLCV candles are sorted ascending by timestamp with strictly valid finite close > 0.
- * Checks if already sorted in O(N) to avoid unnecessary sort allocations in hot loops.
+ * Uses a WeakMap cache by array identity so shared OHLCV windows across events/horizons are O(1).
  */
 export function prepareSortedOhlcv(candles: readonly OhlcvCandle[]): readonly OhlcvCandle[] {
+  const cached = sortedOhlcvCache.get(candles);
+  if (cached) {
+    return cached;
+  }
+
   if (candles.length <= 1) {
+    let result = candles;
     if (candles.length === 1) {
       const c = candles[0];
       if (!c || !Number.isFinite(c.timestamp) || !Number.isFinite(c.close) || c.close <= 0) {
-        return [];
+        result = [];
       }
     }
-    return candles;
+    sortedOhlcvCache.set(candles, result);
+    return result;
   }
 
   let isSortedAndClean = true;
@@ -352,14 +364,15 @@ export function prepareSortedOhlcv(candles: readonly OhlcvCandle[]): readonly Oh
     prevTs = c.timestamp;
   }
 
-  if (isSortedAndClean) {
-    return candles;
-  }
+  const result = isSortedAndClean
+    ? candles
+    : candles
+        .filter((c) => Number.isFinite(c.timestamp) && Number.isFinite(c.close) && c.close > 0)
+        .slice()
+        .sort((a, b) => a.timestamp - b.timestamp);
 
-  return candles
-    .filter((c) => Number.isFinite(c.timestamp) && Number.isFinite(c.close) && c.close > 0)
-    .slice()
-    .sort((a, b) => a.timestamp - b.timestamp);
+  sortedOhlcvCache.set(candles, result);
+  return result;
 }
 
 /**

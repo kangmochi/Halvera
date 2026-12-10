@@ -68,6 +68,11 @@ export const HORIZON_SECONDS: Readonly<Record<HoldHorizon, number>> = {
   "4h": 4 * 60 * 60,
 };
 
+export const COINGECKO_ATTRIBUTION_TEXT = "Data by Coingecko API" as const;
+export const COINGECKO_ATTRIBUTION_URL = "https://www.coingecko.com/en/api" as const;
+export const HALVERA_DISCLAIMER =
+  "Data by Coingecko API. Alpha-decay curves, MEV/bot exclusions, max profitable size (S_max), and Edge Gate states are deterministic computations by Halvera on CoinGecko API & Jupiter data — not CoinGecko API fields or financial advice." as const;
+
 /**
  * Normalizes raw native SOL system-program mint representation returned by
  * some on-chain endpoints into standard Wrapped SOL mint address.
