@@ -3,7 +3,7 @@
 **Execution-delay alpha-decay workbench and slippage-gated Jupiter Swap V2 terminal for Solana long-tail tokens.**
 
 > **Built from scratch for the Long Tail: a CoinGecko API Hackathon on Solana (CoinGecko × Superteam), December 2026.**
-> **Track:** Trading & Financial Markets (*"Are the numbers right, and is the risk handled?"*)
+> **Live App:** [https://halvera.vercel.app](https://halvera.vercel.app) · **Track:** Trading & Financial Markets (*"Are the numbers right, and is the risk handled?"*)
 
 ---
 
