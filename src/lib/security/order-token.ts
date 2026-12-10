@@ -159,10 +159,29 @@ export function computeTransactionBinding(
       .digest("base64url");
 
     const staticAccounts = compiledMsg.staticAccounts.map((acc) => String(acc));
+    const numSigners = compiledMsg.header.numSignerAccounts;
+    const numReadonlySigners = compiledMsg.header.numReadonlySignerAccounts;
+    const numReadonlyNonSigners = compiledMsg.header.numReadonlyNonSignerAccounts;
+    const numWritableSigners = numSigners - numReadonlySigners;
+    const numWritableNonSigners =
+      staticAccounts.length - numSigners - numReadonlyNonSigners;
+
+    const describeStaticAccount = (idx: number): string => {
+      if (idx >= staticAccounts.length) {
+        return `alt:${idx - staticAccounts.length}`;
+      }
+      const isSigner = idx < numSigners;
+      const isWritable = isSigner
+        ? idx < numWritableSigners
+        : idx < numSigners + numWritableNonSigners;
+      return `${staticAccounts[idx]!}:${isSigner ? "S" : "-"}${isWritable ? "W" : "R"}`;
+    };
+
     const coreHash = createHash("sha256");
     coreHash.update(`v:${String(compiledMsg.version)}\n`);
     coreHash.update(`bh:${String(compiledMsg.lifetimeToken)}\n`);
-    coreHash.update(`fp:${staticAccounts[0] ?? ""}\n`);
+    coreHash.update(`ns:${numSigners}\n`);
+    coreHash.update(`fp:${describeStaticAccount(0)}\n`);
 
     const altLookups =
       compiledMsg.version === 0 && "addressTableLookups" in compiledMsg
@@ -183,7 +202,7 @@ export function computeTransactionBinding(
         continue;
       }
       const accTokens = (ix.accountIndices ?? []).map((idx) =>
-        idx < staticAccounts.length ? staticAccounts[idx]! : `alt:${idx - staticAccounts.length}`
+        describeStaticAccount(idx)
       );
       const dataHex = ix.data ? Buffer.from(ix.data).toString("hex") : "";
       coreHash.update(`ix:${programId}|${accTokens.join(",")}|${dataHex}\n`);

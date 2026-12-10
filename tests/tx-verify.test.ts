@@ -1090,6 +1090,55 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
     );
     expect(replayRes.status).toBe(403);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // 6. Stage 5: header/privilege escalation (READONLY -> WRITABLE on core account) changes coreIxHash!
+    const readonlyExtra = ATTACKER;
+    const baseWithReadonly = buildWireTransaction(0, signer.address, [
+      {
+        programAddress: address(JUPITER_V6_PROGRAM),
+        accounts: [
+          { address: address(signer.address), role: AccountRole.WRITABLE_SIGNER },
+          { address: address(readonlyExtra), role: AccountRole.READONLY },
+        ],
+        data: new Uint8Array([0xe5, 0x17, 0xcb, 0x97, 0x7a, 0xe3, 0xad, 0x2a]),
+      },
+    ]);
+    const escalatedWritable = buildWireTransaction(0, signer.address, [
+      {
+        programAddress: address(JUPITER_V6_PROGRAM),
+        accounts: [
+          { address: address(signer.address), role: AccountRole.WRITABLE_SIGNER },
+          { address: address(readonlyExtra), role: AccountRole.WRITABLE },
+        ],
+        data: new Uint8Array([0xe5, 0x17, 0xcb, 0x97, 0x7a, 0xe3, 0xad, 0x2a]),
+      },
+    ]);
+    const bindBase = computeTransactionBinding(baseWithReadonly);
+    const bindEscalated = computeTransactionBinding(escalatedWritable);
+    expect(bindBase?.coreIxHash).not.toBe(bindEscalated?.coreIxHash);
+
+    // 7. Stage 5: non-gasless 2-signer transaction missing 2nd signer is rejected with MISSING_SIGNATURE
+    const secondSigner = makeRealEd25519Signer();
+    const twoSignerUnsigned = buildWireTransaction(0, signer.address, [
+      {
+        programAddress: address(JUPITER_V6_PROGRAM),
+        accounts: [
+          { address: address(signer.address), role: AccountRole.WRITABLE_SIGNER },
+          { address: address(secondSigner.address), role: AccountRole.READONLY_SIGNER },
+        ],
+        data: new Uint8Array([0xe5, 0x17, 0xcb, 0x97, 0x7a, 0xe3, 0xad, 0x2a]),
+      },
+    ]);
+    const partiallySigned = signer.signTxBase64(twoSignerUnsigned);
+    const partialRes = verifySignedSwapTransaction({
+      signedTransactionBase64: partiallySigned,
+      expectedTaker: signer.address,
+      expectedFeePayer: signer.address,
+      allowGasless: false,
+      verifySignature: verifyEd25519Signature,
+    });
+    expect(partialRes.ok).toBe(false);
+    if (!partialRes.ok) expect(partialRes.code).toBe("MISSING_SIGNATURE");
   });
 
   it("GAP-2: blocks live >15% priceImpactPct or >5% outAmount drift (409 QUOTE_DRIFT_EXCEEDED) and mints valid orderToken on clean 200 order", async () => {
@@ -1360,6 +1409,31 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
       expect(badQuoteRes.status).toBe(422);
       expect(((await badQuoteRes.json()) as { code: string }).code).toBe("ORDER_QUOTE_MISMATCH");
     }
+
+    // Stage 5: fail-closed when priceImpactPct is null on live order -> 409 QUOTE_DRIFT_EXCEEDED
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            requestId: "req-null-impact",
+            inputMint: USDC_MINT,
+            outputMint: MINT,
+            inAmount: "500000000",
+            outAmount: "995000000",
+            otherAmountThreshold: "990025000",
+            slippageBps: 50,
+            priceImpactPct: null,
+            routePlan: [],
+            transaction: cleanTxB64,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const nullImpactRes = await postSwapOrder(makeOrderReq("198.51.100.95"));
+    expect(nullImpactRes.status).toBe(409);
+    expect(((await nullImpactRes.json()) as { code: string }).code).toBe("QUOTE_DRIFT_EXCEEDED");
   });
 
   it("counts every physical HTTP retry attempt in JupiterClient.callsUsed", async () => {

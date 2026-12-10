@@ -302,8 +302,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // 0-extra-call live quote-drift guard vs gated ladder economics
+    // 0-extra-call live quote-drift guard vs gated ladder economics (fail-closed on missing economics)
     if (!overrideBlockedGate) {
+      const missingImpact = order.priceImpactPct === null;
       const excessiveImpact =
         order.priceImpactPct !== null && Math.abs(order.priceImpactPct) > 0.15;
       const matchedPoint = quoteCurve.ladder.find(
@@ -314,17 +315,28 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         UNSIGNED_INT_REGEX.test(matchedPoint.outAmountToken)
           ? BigInt(matchedPoint.outAmountToken)
           : null;
+      const missingLadderOutput =
+        matchedPoint !== undefined && gatedOutToken === null;
       const driftedWorseThan5Pct =
         gatedOutToken !== null &&
         gatedOutToken > 0n &&
         parsedOut * 100n < gatedOutToken * 95n;
 
-      if (excessiveImpact || driftedWorseThan5Pct) {
+      if (
+        missingImpact ||
+        excessiveImpact ||
+        missingLadderOutput ||
+        driftedWorseThan5Pct
+      ) {
         return NextResponse.json(
           {
-            error: excessiveImpact
-              ? "Live Jupiter order price impact exceeds 15% safety threshold. Re-quote or confirm manual Risk Override."
-              : "Live Jupiter quote drifted >5% worse than gated quote ladder. Re-quote or confirm manual Risk Override.",
+            error: missingImpact
+              ? "Live Jupiter order is missing priceImpactPct economics. Re-quote or confirm manual Risk Override."
+              : missingLadderOutput
+                ? "Cached quote ladder is missing reference output amount for drift verification. Re-quote or confirm manual Risk Override."
+                : excessiveImpact
+                  ? "Live Jupiter order price impact exceeds 15% safety threshold. Re-quote or confirm manual Risk Override."
+                  : "Live Jupiter quote drifted >5% worse than gated quote ladder. Re-quote or confirm manual Risk Override.",
             code: "QUOTE_DRIFT_EXCEEDED",
             edgeGate,
           },

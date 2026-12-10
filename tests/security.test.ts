@@ -167,8 +167,8 @@ function makeSeededQuote(sizeUsd: number, rtCost: number): QuoteCurveResponse {
     userSizeUsd: sizeUsd,
     slippageBps: 50,
     ladder: [
-      { sizeUsd: 250, routable: true, rtCost: 0.005 },
-      { sizeUsd, routable: true, rtCost },
+      { sizeUsd: 250, routable: true, rtCost: 0.005, outAmountToken: "2000000000" },
+      { sizeUsd, routable: true, rtCost, outAmountToken: "4000000000" },
     ],
     unroutableCount: 0,
     allUnroutable: false,

@@ -925,6 +925,21 @@ export function verifySignedSwapTransaction(
     };
   }
 
+  // For non-gasless transactions, EVERY required signer in the header must carry a signature
+  // (for gasless JupiterZ swaps, the relayer feePayer signs server-side during /execute).
+  if (!effectiveAllowGasless) {
+    const requiredSigners = staticAccounts.slice(0, numSigners);
+    for (const reqSigner of requiredSigners) {
+      if (!signedAddresses.includes(reqSigner)) {
+        return {
+          ok: false,
+          code: "MISSING_SIGNATURE",
+          reason: `Non-gasless transaction is missing required signature for ${reqSigner}.`,
+        };
+      }
+    }
+  }
+
   return verifySwapTransaction({
     transactionBase64: trimmedB64,
     expectedTaker: effectiveTaker,
