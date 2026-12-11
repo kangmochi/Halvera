@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 128" width="1024" height="256" fill="none" role="img" aria-label="halvera logo (day mode)">
+  <defs>
+    <linearGradient id="hl-day-sq-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#f4f7fb"/>
+      <stop offset="100%" stop-color="#e6edf6"/>
+    </linearGradient>
+    <radialGradient id="hl-day-sq-sheen" cx="22%" cy="16%" r="65%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="60%" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hl-day-wave-ambient" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hl-day-sq-border" x1="8" y1="8" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#cbd5e1" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#94a3b8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="hl-day-fill-top" x1="44" y1="43" x2="44" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891b2" stop-opacity="0.50"/>
+      <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#67e8f9" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="hl-day-fill-bot" x1="84" y1="64" x2="84" y2="85" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.46"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#bae6fd" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="hl-day-wave-stroke" x1="22" y1="44" x2="106" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0a101d"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0e293b"/>
+    </linearGradient>
+    <filter id="hl-day-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.2" result="blur"/>
+      <feColorMatrix in="blur" type="matrix"
+        values="0 0 0 0 0.03
+                0 0 0 0 0.65
+                0 0 0 0 0.80
+                0 0 0 0.30 0" result="cyanGlow"/>
+      <feMerge>
+        <feMergeNode in="cyanGlow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="hl-day-drop" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4.5" flood-color="#0f172a" flood-opacity="0.12"/>
+    </filter>
+  
+  </defs>
+  
+  <g transform="translate(8, 0)">
+    
+    <g filter="url(#hl-day-drop)">
+      <rect x="8" y="8" width="112" height="112" rx="28" ry="28" fill="url(#hl-day-sq-bg)"/>
+      <rect x="8" y="8" width="112" height="112" rx="28" ry="28" fill="url(#hl-day-sq-sheen)"/>
+      <circle cx="64" cy="64" r="44" fill="url(#hl-day-wave-ambient)"/>
+      <rect x="8.8" y="8.8" width="110.4" height="110.4" rx="27.2" ry="27.2"
+            fill="none" stroke="url(#hl-day-sq-border)" stroke-width="1.6"/>
+    </g>
+
+    <!-- Half-horizon translucent fills -->
+    <path d="M 22 64 C 32 43, 50 43, 64 64 Z" fill="url(#hl-day-fill-top)"/>
+    <path d="M 64 64 C 78 85, 96 85, 106 64 Z" fill="url(#hl-day-fill-bot)"/>
+
+    <!-- Subtle horizon baseline -->
+    <line x1="22" y1="64" x2="106" y2="64" stroke="#0891b2" stroke-opacity="0.45" stroke-width="1.25" stroke-linecap="round"/>
+
+    <!-- Crisp primary S-wave ribbon -->
+    <g filter="url(#hl-day-glow)">
+      <path d="M 23 63.2 C 33 43, 50 43, 64 64 C 78 85, 95 85, 105 64.8" fill="none" stroke="url(#hl-day-wave-stroke)"
+            stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  
+    
+    <g transform="translate(0, 4)">
+      <g fill="none" stroke="#0b1120" stroke-width="9.2" stroke-linecap="butt" stroke-linejoin="round">
+        <!-- h -->
+        <line x1="160" y1="22" x2="160" y2="88"/>
+        <path d="M 160 61 C 160 48, 169.5 43.5, 179.5 43.5 C 189.5 43.5, 195.5 49.5, 195.5 60.5 L 195.5 88"/>
+
+        <!-- a (single-story geometric) -->
+        <circle cx="232.5" cy="65.8" r="18.6"/>
+        <line x1="251.1" y1="43" x2="251.1" y2="88"/>
+
+        <!-- l -->
+        <line x1="273.5" y1="22" x2="273.5" y2="88"/>
+
+        <!-- e -->
+        <path d="M 381 76.2 A 18.6 18.6 0 1 1 383.8 64.5 L 346.6 64.5"/>
+
+        <!-- r -->
+        <line x1="404.5" y1="43" x2="404.5" y2="88"/>
+        <path d="M 404.5 60.5 C 404.5 49, 412 43.5, 423 43.5 L 426.5 43.5"/>
+
+        <!-- a (single-story geometric) -->
+        <circle cx="456.5" cy="65.8" r="18.6"/>
+        <line x1="475.1" y1="43" x2="475.1" y2="88"/>
+      </g>
+      <!-- v: crisp flat-top, flat-apex filled geometric polygon flush on baseline y=88 -->
+      <path fill="#0b1120" d="M 288.2 43 L 298.2 43 L 312.2 76.8 L 326.2 43 L 336.2 43 L 316.6 88 L 307.8 88 Z"/>
+    </g>
+  
+  </g>
+</svg>

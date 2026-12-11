@@ -259,13 +259,17 @@ export function Workbench() {
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#06090e]/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1520px] flex-wrap items-center justify-between gap-3 px-4 py-2.5">
           <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              <div className="flex h-7 w-7 items-center justify-center rounded border border-cyan-400/50 bg-cyan-500/15 font-mono text-sm font-bold text-cyan-300">
-                H½
-              </div>
+            <div className="flex items-center gap-2.5">
+              <img
+                src="/brand/halvera-icon-night.svg"
+                alt="halvera"
+                width={32}
+                height={32}
+                className="h-8 w-8 shrink-0"
+              />
               <div>
-                <h1 className="font-mono text-sm font-bold tracking-wider text-slate-100">
-                  HALVERA
+                <h1 className="text-base font-semibold tracking-tight text-white leading-tight">
+                  halvera
                 </h1>
                 <p className="text-[10px] text-slate-400">
                   Execution-Delay Alpha-Decay Workbench · Solana Mainnet

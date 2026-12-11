@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" fill="none" role="img" aria-label="halvera icon (night mode)">
+  <defs>
+    <linearGradient id="hi-night-sq-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#27303d"/>
+      <stop offset="35%" stop-color="#141a24"/>
+      <stop offset="70%" stop-color="#11161f"/>
+      <stop offset="100%" stop-color="#232b38"/>
+    </linearGradient>
+    <radialGradient id="hi-night-sq-sheen" cx="24%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#94a3b8" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hi-night-wave-ambient" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070a0f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hi-night-sq-border" x1="8" y1="8" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e2e8f0" stop-opacity="0.52"/>
+      <stop offset="30%" stop-color="#64748b" stop-opacity="0.26"/>
+      <stop offset="68%" stop-color="#475569" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0.46"/>
+    </linearGradient>
+    <linearGradient id="hi-night-fill-top" x1="44" y1="43" x2="44" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f0f9ff" stop-opacity="0.88"/>
+      <stop offset="48%" stop-color="#7dd3fc" stop-opacity="0.56"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="hi-night-fill-bot" x1="84" y1="64" x2="84" y2="85" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bae6fd" stop-opacity="0.72"/>
+      <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="hi-night-wave-stroke" x1="22" y1="44" x2="106" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#f0f9ff"/>
+      <stop offset="100%" stop-color="#e0f2fe"/>
+    </linearGradient>
+    <filter id="hi-night-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="3.4" result="blur"/>
+      <feColorMatrix in="blur" type="matrix"
+        values="0 0 0 0 0.22
+                0 0 0 0 0.78
+                0 0 0 0 0.96
+                0 0 0 0.72 0" result="cyanGlow"/>
+      <feMerge>
+        <feMergeNode in="cyanGlow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="hi-night-drop" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  
+  </defs>
+  
+    <g filter="url(#hi-night-drop)">
+      <rect x="8" y="8" width="112" height="112" rx="28" ry="28" fill="url(#hi-night-sq-bg)"/>
+      <rect x="8" y="8" width="112" height="112" rx="28" ry="28" fill="url(#hi-night-sq-sheen)"/>
+      <circle cx="64" cy="64" r="44" fill="url(#hi-night-wave-ambient)"/>
+      <rect x="8.8" y="8.8" width="110.4" height="110.4" rx="27.2" ry="27.2"
+            fill="none" stroke="url(#hi-night-sq-border)" stroke-width="1.6"/>
+    </g>
+
+    <!-- Half-horizon translucent fills -->
+    <path d="M 22 64 C 32 43, 50 43, 64 64 Z" fill="url(#hi-night-fill-top)"/>
+    <path d="M 64 64 C 78 85, 96 85, 106 64 Z" fill="url(#hi-night-fill-bot)"/>
+
+    <!-- Subtle horizon baseline -->
+    <line x1="22" y1="64" x2="106" y2="64" stroke="#bae6fd" stroke-opacity="0.42" stroke-width="1.25" stroke-linecap="round"/>
+
+    <!-- Crisp primary S-wave ribbon -->
+    <g filter="url(#hi-night-glow)">
+      <path d="M 23 63.2 C 33 43, 50 43, 64 64 C 78 85, 95 85, 105 64.8" fill="none" stroke="url(#hi-night-wave-stroke)"
+            stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  
+</svg>

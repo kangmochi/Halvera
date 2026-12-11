@@ -1,4 +1,10 @@
-# Halvera
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="public/brand/halvera-logo-night.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="public/brand/halvera-logo-day.svg" />
+    <img alt="halvera" src="public/brand/halvera-logo-night.svg" height="56" />
+  </picture>
+</p>
 
 **Execution-delay alpha-decay workbench and slippage-gated Jupiter Swap V2 terminal for Solana long-tail tokens.**
 
@@ -176,3 +182,18 @@ src/
 └─ components/
    └─ {SolanaProviders,Workbench,RiskStrip,DecayChart,SizingCurve,CitationTable,SwapGatePanel}.tsx
 ```
+
+---
+
+## Brand Assets (Day & Night Mode)
+
+All official vector (`.svg`) and high-resolution raster (`.png`) logo assets live in [`public/brand/`](public/brand/):
+
+| Asset | Night Mode (Dark UI) | Day Mode (Light UI) |
+|---|---|---|
+| **Horizontal Logo (SVG)** | [`halvera-logo-night.svg`](public/brand/halvera-logo-night.svg) | [`halvera-logo-day.svg`](public/brand/halvera-logo-day.svg) |
+| **Horizontal Logo (Transparent PNG)** | [`halvera-logo-night.png`](public/brand/halvera-logo-night.png) | [`halvera-logo-day.png`](public/brand/halvera-logo-day.png) |
+| **Squircle App Icon (SVG)** | [`halvera-icon-night.svg`](public/brand/halvera-icon-night.svg) | [`halvera-icon-day.svg`](public/brand/halvera-icon-day.svg) |
+| **Squircle App Icon (512×512 PNG)** | [`halvera-icon-night.png`](public/brand/halvera-icon-night.png) | [`halvera-icon-day.png`](public/brand/halvera-icon-day.png) |
+| **16:9 Showcase Banner (1600×900 PNG)** | [`halvera-banner-night.png`](public/brand/halvera-banner-night.png) | [`halvera-banner-day.png`](public/brand/halvera-banner-day.png) |
+
