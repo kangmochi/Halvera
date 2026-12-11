@@ -8,22 +8,15 @@ import {
   SlidersHorizontal,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { evaluateEdgeGate } from "@/lib/math/sizing";
+import { useHalveraWorkbench } from "@/lib/client/useHalveraWorkbench";
 import {
   COINGECKO_ATTRIBUTION_TEXT,
   COINGECKO_ATTRIBUTION_URL,
-  findPresetByMint,
   HALVERA_DISCLAIMER,
   HOLD_HORIZONS,
-  normalizeSolanaMint,
   TOKEN_PRESETS,
   type ExecutableDelaySec,
-  type HoldHorizon,
 } from "@/lib/presets";
-import { isValidSolanaAddress } from "@/lib/security/schemas";
-import type { AuditResponse } from "@/lib/services/audit-service";
-import type { QuoteCurveResponse } from "@/lib/services/quote-service";
 import { CitationTable } from "./CitationTable";
 import { RiskStrip } from "./RiskStrip";
 import { SwapGatePanel } from "./SwapGatePanel";
@@ -59,199 +52,38 @@ function formatSignedPct(val: number | null | undefined): string {
 }
 
 export function Workbench() {
-  const [activeMint, setActiveMint] = useState<string>(TOKEN_PRESETS[0]!.mint);
-  const [mintInput, setMintInput] = useState<string>(TOKEN_PRESETS[0]!.mint);
-  const [mintInputError, setMintInputError] = useState<string | null>(null);
-
-  const [userSizeUsd, setUserSizeUsd] = useState<number>(1_000);
-  const [activeDelaySec, setActiveDelaySec] = useState<ExecutableDelaySec>(15);
-  const [horizon, setHorizon] = useState<HoldHorizon>("1h");
-  const [slippageBps, setSlippageBps] = useState<number>(50);
-
-  const [audit, setAudit] = useState<AuditResponse | null>(null);
-  const [quoteCurve, setQuoteCurve] = useState<QuoteCurveResponse | null>(null);
-  const [auditLoading, setAuditLoading] = useState<boolean>(true);
-  const [quoteLoading, setQuoteLoading] = useState<boolean>(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const auditAbortRef = useRef<AbortController | null>(null);
-  const quoteAbortRef = useRef<AbortController | null>(null);
-  const userSizeUsdRef = useRef<number>(userSizeUsd);
-  const lastAutoQuotedKeyRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    userSizeUsdRef.current = userSizeUsd;
-  }, [userSizeUsd]);
-
-  const fetchAudit = useCallback(async (mint: string, initialHorizon: HoldHorizon) => {
-    auditAbortRef.current?.abort();
-    const controller = new AbortController();
-    auditAbortRef.current = controller;
-    setAuditLoading(true);
-    setErrorMsg(null);
-
-    try {
-      const res = await fetch(
-        `/api/audit?mint=${encodeURIComponent(mint)}&horizon=${initialHorizon}`,
-        { signal: controller.signal }
-      );
-      const json = (await res.json()) as AuditResponse & { error?: string };
-      if (!res.ok) {
-        throw new Error(json.error ?? `Audit request failed (HTTP ${res.status})`);
-      }
-      setAudit(json);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      setErrorMsg(err instanceof Error ? err.message : "Failed to load CoinGecko audit.");
-    } finally {
-      if (!controller.signal.aborted) {
-        setAuditLoading(false);
-      }
-    }
-  }, []);
-
-  const fetchQuoteCurve = useCallback(
-    async (mint: string, sizeUsd: number, bps: number) => {
-      quoteAbortRef.current?.abort();
-      const controller = new AbortController();
-      quoteAbortRef.current = controller;
-      setQuoteLoading(true);
-
-      try {
-        const res = await fetch(
-          `/api/quote-curve?mint=${encodeURIComponent(mint)}&userSizeUsd=${encodeURIComponent(
-            String(sizeUsd)
-          )}&slippageBps=${bps}`,
-          { signal: controller.signal }
-        );
-        const json = (await res.json()) as QuoteCurveResponse & { error?: string };
-        if (!res.ok) {
-          throw new Error(json.error ?? `Quote curve failed (HTTP ${res.status})`);
-        }
-        setQuoteCurve(json);
-      } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setErrorMsg((prev) =>
-          prev ?? (err instanceof Error ? err.message : "Failed to load Jupiter quotes.")
-        );
-      } finally {
-        if (!controller.signal.aborted) {
-          setQuoteLoading(false);
-        }
-      }
-    },
-    []
-  );
-
-  // Fetch audit & quote curve in parallel when mint or slippage changes (zero waterfall!)
-  useEffect(() => {
-    void fetchAudit(activeMint, "1h");
-  }, [activeMint, fetchAudit]);
-
-  useEffect(() => {
-    lastAutoQuotedKeyRef.current = null;
-    void fetchQuoteCurve(activeMint, userSizeUsdRef.current, slippageBps);
-  }, [activeMint, slippageBps, fetchQuoteCurve]);
-
-  function handleSelectPreset(mint: string) {
-    setMintInput(mint);
-    setMintInputError(null);
-    setActiveMint(mint);
-  }
+  const {
+    activeMint,
+    mintInput,
+    mintInputError,
+    userSizeUsd,
+    activeDelaySec,
+    horizon,
+    slippageBps,
+    audit: matchedAudit,
+    quoteCurve: matchedQuoteCurve,
+    auditLoading,
+    quoteLoading,
+    errorMsg,
+    activeCurve,
+    activeDelayBucket,
+    edgeGate,
+    tokenSymbol,
+    setMintInput,
+    setUserSizeUsd,
+    setActiveDelaySec,
+    setHorizon,
+    setSlippageBps,
+    selectPreset: handleSelectPreset,
+    submitMint,
+    requote,
+    refresh,
+  } = useHalveraWorkbench();
 
   function handleSubmitMint(e: React.FormEvent) {
     e.preventDefault();
-    const cleaned = mintInput.trim();
-    if (!isValidSolanaAddress(cleaned)) {
-      setMintInputError("Invalid Solana base58 mint address (32–44 chars, no 0/O/I/l).");
-      return;
-    }
-    setMintInputError(null);
-    setActiveMint(cleaned);
+    submitMint();
   }
-
-  // Strictly match audit & quoteCurve to activeMint + slippageBps so cross-token
-  // async races or upstream errors can never evaluate Token A's edge for Token B.
-  const normalizedActiveMint = useMemo(
-    () => normalizeSolanaMint(activeMint),
-    [activeMint]
-  );
-
-  const matchedAudit = useMemo(() => {
-    if (!audit) return null;
-    return normalizeSolanaMint(audit.mint) === normalizedActiveMint ? audit : null;
-  }, [audit, normalizedActiveMint]);
-
-  const matchedQuoteCurve = useMemo(() => {
-    if (!quoteCurve) return null;
-    return normalizeSolanaMint(quoteCurve.mint) === normalizedActiveMint &&
-      quoteCurve.slippageBps === slippageBps
-      ? quoteCurve
-      : null;
-  }, [quoteCurve, normalizedActiveMint, slippageBps]);
-
-  // Auto-quote out-of-ladder sizes (e.g. $1-$2 dust swaps or >$50k) with 350ms debounce
-  // so client Edge Gate stays consistent with server /api/swap/order without extra calls inside [$250..$50k].
-  useEffect(() => {
-    if (!matchedQuoteCurve || quoteLoading) return;
-    const ladder = matchedQuoteCurve.ladder;
-    if (ladder.length === 0) return;
-
-    const rounded = Math.round(userSizeUsd * 100) / 100;
-    const hasExact = ladder.some((pt) => Math.abs(pt.sizeUsd - rounded) < 0.005);
-    if (hasExact) return;
-
-    const sizes = ladder.map((pt) => pt.sizeUsd);
-    const minLadder = Math.min(...sizes);
-    const maxLadder = Math.max(...sizes);
-    if (rounded >= minLadder && rounded <= maxLadder) return;
-
-    const autoKey = `${normalizedActiveMint}:${rounded}:${slippageBps}`;
-    if (lastAutoQuotedKeyRef.current === autoKey) return;
-
-    const timer = window.setTimeout(() => {
-      lastAutoQuotedKeyRef.current = autoKey;
-      void fetchQuoteCurve(activeMint, rounded, slippageBps);
-    }, 350);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    activeMint,
-    normalizedActiveMint,
-    userSizeUsd,
-    slippageBps,
-    matchedQuoteCurve,
-    quoteLoading,
-    fetchQuoteCurve,
-  ]);
-
-  // Instant <1ms client recomputation when toggling delay, horizon, or sliding position size!
-  const activeCurve = useMemo(() => {
-    if (!matchedAudit) return null;
-    return matchedAudit.curvesByHorizon[horizon] ?? matchedAudit.activeCurve;
-  }, [matchedAudit, horizon]);
-
-  const activeDelayBucket = useMemo(() => {
-    if (!activeCurve) return null;
-    return activeCurve.buckets.find((b) => b.delaySec === activeDelaySec) ?? null;
-  }, [activeCurve, activeDelaySec]);
-
-  const edgeGate = useMemo(() => {
-    if (!activeCurve || !matchedQuoteCurve) return null;
-    return evaluateEdgeGate({
-      medianReturn: activeDelayBucket?.medianReturn ?? null,
-      sampleSize: activeDelayBucket?.sampleSize ?? 0,
-      userSizeUsd,
-      ladder: matchedQuoteCurve.ladder,
-      risk: matchedAudit?.risk,
-    });
-  }, [activeCurve, activeDelayBucket, matchedQuoteCurve, userSizeUsd, matchedAudit?.risk]);
-
-  const tokenSymbol = (
-    matchedAudit?.token.symbol ??
-    findPresetByMint(normalizedActiveMint)?.symbol ??
-    normalizedActiveMint.slice(0, 6)
-  ).toUpperCase();
 
   return (
     <div className="min-h-screen bg-[#06090e] text-slate-200">
@@ -307,10 +139,7 @@ export function Workbench() {
                 <input
                   type="text"
                   value={mintInput}
-                  onChange={(e) => {
-                    setMintInput(e.target.value);
-                    if (mintInputError) setMintInputError(null);
-                  }}
+                  onChange={(e) => setMintInput(e.target.value)}
                   placeholder="Paste Solana base58 mint…"
                   aria-label="Solana token mint address"
                   className="w-64 rounded border border-slate-800 bg-[#0d131c] py-1.5 pr-2 pl-8 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none sm:w-80"
@@ -325,10 +154,7 @@ export function Workbench() {
               <button
                 type="button"
                 title="Refresh live audit and Jupiter quote curve"
-                onClick={() => {
-                  void fetchAudit(activeMint, horizon);
-                  void fetchQuoteCurve(activeMint, userSizeUsd, slippageBps);
-                }}
+                onClick={refresh}
                 className="rounded border border-slate-800 bg-[#0d131c] p-1.5 text-slate-400 hover:border-slate-700 hover:text-cyan-300"
               >
                 <RefreshCw
@@ -399,7 +225,7 @@ export function Workbench() {
                 />
                 <button
                   type="button"
-                  onClick={() => void fetchQuoteCurve(activeMint, userSizeUsd, slippageBps)}
+                  onClick={() => requote()}
                   className="rounded border border-slate-700 bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200"
                 >
                   Re-quote
@@ -429,8 +255,7 @@ export function Workbench() {
                       (pt) => Math.abs(pt.sizeUsd - sz) < 0.005
                     );
                     if (matchedQuoteCurve && !hasExact) {
-                      lastAutoQuotedKeyRef.current = `${normalizedActiveMint}:${sz}:${slippageBps}`;
-                      void fetchQuoteCurve(activeMint, sz, slippageBps);
+                      requote(sz);
                     }
                   }}
                   className={`rounded border px-2 py-0.5 font-mono text-[10px] tabular-nums transition ${
