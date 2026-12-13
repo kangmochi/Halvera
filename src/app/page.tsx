@@ -1,5 +1,5 @@
-import { Workbench } from "@/components/Workbench";
+import { HalveraLanding } from "@/components/landing/HalveraLanding";
 
 export default function HomePage() {
-  return <Workbench />;
+  return <HalveraLanding />;
 }
