@@ -1140,6 +1140,14 @@ describe("Stage 2 quant & data-integrity regressions (V-C4, V-H2, V-H9..H11, V-M
       expect(second.meta.jupiterCalls).toBe(0);
       expect(second.userSizeUsd).toBe(250);
       expect(fetchCalls).toBe(10);
+
+      // Dust size ($1) merges into cached standard ladder using ONLY 2 Jupiter calls (not 12!)
+      const dust = await runQuoteCurve(mint, 1, 50, { fetchImpl: mockJupFetch });
+      expect(dust.meta.cached).toBe(false);
+      expect(dust.meta.jupiterCalls).toBe(2);
+      expect(dust.ladder.length).toBe(6);
+      expect(dust.ladder[0]?.sizeUsd).toBe(1);
+      expect(fetchCalls).toBe(12);
     } finally {
       if (prevJupKey === undefined) delete process.env.JUPITER_API_KEY;
       else process.env.JUPITER_API_KEY = prevJupKey;

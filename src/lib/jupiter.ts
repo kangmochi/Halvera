@@ -261,12 +261,18 @@ export class JupiterClient {
 
       const retryable = res.status === 429 || res.status >= 500;
       if (retryable && attempt < maxRetries) {
-        const retryAfter = Number(res.headers.get("retry-after"));
+        const retryAfterHeader = res.headers.get("retry-after");
+        const retryAfter =
+          retryAfterHeader !== null ? Number(retryAfterHeader) : Number.NaN;
         const jitterMs = Math.floor(Math.random() * 200);
+        const defaultBackoff =
+          res.status === 429 && retryAfterHeader === null
+            ? Math.min(1_200 * 2 ** attempt, 4_000) + jitterMs
+            : 500 * 2 ** attempt + jitterMs;
         const backoffMs =
           Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1000, 4000)
-            : 500 * 2 ** attempt + jitterMs;
+            ? Math.min(retryAfter * 1000, 4_000)
+            : defaultBackoff;
         await new Promise((r) => setTimeout(r, backoffMs));
         continue;
       }
@@ -394,10 +400,123 @@ export class JupiterClient {
   }
 
   /**
+   * Executes a single 2-leg round-trip quote (USDC -> mint -> USDC = 2 calls)
+   * so custom/dust sizes ($1, $2, etc.) can merge into an already cached standard
+   * ladder without re-quoting all 5 standard sizes.
+   */
+  async fetchSingleRoundTripPoint(params: {
+    mint: string;
+    sizeUsd: number;
+    slippageBps: number;
+    maxRetries?: number;
+  }): Promise<{
+    readonly point: QuoteLadderPoint;
+    readonly jupiterCalls: number;
+  }> {
+    const normalizedMint = normalizeSolanaMint(params.mint);
+    const sizeUsd = Math.round(params.sizeUsd * 100) / 100;
+    const inAmountUsdc = usdToUsdcBaseUnits(sizeUsd);
+    const retries = params.maxRetries ?? 3;
+
+    let buyRes:
+      | { ok: true; order: JupiterOrderResponse }
+      | { ok: false; errorCode: string; errorMessage: string };
+    try {
+      buyRes = await this.getOrder({
+        inputMint: USDC_MINT,
+        outputMint: normalizedMint,
+        amount: inAmountUsdc,
+        slippageBps: params.slippageBps,
+        maxRetries: retries,
+      });
+    } catch (err) {
+      if (isRetryableOrTransientError(err)) {
+        throw err;
+      }
+      buyRes = {
+        ok: false,
+        errorCode: "NO_ROUTES_FOUND",
+        errorMessage: "Buy quote failed",
+      };
+    }
+
+    if (!buyRes.ok) {
+      return {
+        point: {
+          sizeUsd,
+          routable: false,
+          rtCost: null,
+          inAmountUsdc: inAmountUsdc.toString(),
+          errorCode: buyRes.errorCode,
+        },
+        jupiterCalls: this.callsUsed,
+      };
+    }
+
+    const outAmountToken = buyRes.order.outAmount;
+    try {
+      const sellRes = await this.getOrder({
+        inputMint: normalizedMint,
+        outputMint: USDC_MINT,
+        amount: outAmountToken,
+        slippageBps: params.slippageBps,
+        maxRetries: retries,
+      });
+
+      if (!sellRes.ok) {
+        return {
+          point: {
+            sizeUsd,
+            routable: false,
+            rtCost: null,
+            inAmountUsdc: inAmountUsdc.toString(),
+            outAmountToken,
+            buyPriceImpactPct: buyRes.order.priceImpactPct,
+            errorCode: sellRes.errorCode,
+          },
+          jupiterCalls: this.callsUsed,
+        };
+      }
+
+      const rtCost = computeRoundTripCost(inAmountUsdc, sellRes.order.outAmount);
+      return {
+        point: {
+          sizeUsd,
+          routable: true,
+          rtCost,
+          inAmountUsdc: inAmountUsdc.toString(),
+          outAmountToken,
+          outAmountBackUsdc: sellRes.order.outAmount,
+          buyPriceImpactPct: buyRes.order.priceImpactPct,
+          sellPriceImpactPct: sellRes.order.priceImpactPct,
+          errorCode: null,
+        },
+        jupiterCalls: this.callsUsed,
+      };
+    } catch (err) {
+      if (isRetryableOrTransientError(err)) {
+        throw err;
+      }
+      return {
+        point: {
+          sizeUsd,
+          routable: false,
+          rtCost: null,
+          inAmountUsdc: inAmountUsdc.toString(),
+          outAmountToken,
+          buyPriceImpactPct: buyRes.order.priceImpactPct,
+          errorCode: "NO_ROUTES_FOUND",
+        },
+        jupiterCalls: this.callsUsed,
+      };
+    }
+  }
+
+  /**
    * Executes the 2-wave parallel round-trip quote ladder (<= 12 calls total):
    * - Ladder: {$250, $1_000, $5_000, $15_000, $50_000} (+ userSizeUsd if not present)
-   * - Wave 1 (parallel): USDC(S) -> mint(Q) in exact BigInt USDC base units
-   * - Wave 2 (parallel): mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
+   * - Wave 1 (bounded concurrency): USDC(S) -> mint(Q) in exact BigInt USDC base units
+   * - Wave 2 (bounded concurrency): mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
    * - RT_cost(S) = (S - S_back) / S computed via BigInt
    */
   async fetchRoundTripLadder(params: {
@@ -415,6 +534,8 @@ export class JupiterClient {
     sizeSet.add(roundedUserSize);
 
     const sizes = Array.from(sizeSet).sort((a, b) => a - b);
+    const isExtendedLadder = sizes.length > STANDARD_SIZE_LADDER_USD.length;
+    const waveRetries = isExtendedLadder ? 3 : LADDER_MAX_RETRIES;
 
     // Wave 1 (bounded concurrency to avoid Jupiter burst 429s): Buy leg USDC(S) -> mint(Q)
     const wave1 = await mapWithConcurrency(
@@ -429,7 +550,7 @@ export class JupiterClient {
             outputMint: normalizedMint,
             amount: inAmountUsdc,
             slippageBps: params.slippageBps,
-            maxRetries: LADDER_MAX_RETRIES,
+            maxRetries: waveRetries,
           });
           return { sizeUsd, inAmountUsdc, buyRes };
         } catch (err) {
@@ -448,6 +569,12 @@ export class JupiterClient {
         }
       }
     );
+
+    // On cold 6-size ladders (12 calls > Jupiter's 10-call burst bucket), allow a brief
+    // token-bucket refill pause before Wave 2 so calls 11-12 succeed cleanly.
+    if (isExtendedLadder) {
+      await new Promise((r) => setTimeout(r, 1_200));
+    }
 
     // Wave 2 (bounded concurrency): Sell leg mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
     const ladder = await mapWithConcurrency(
@@ -472,7 +599,7 @@ export class JupiterClient {
             outputMint: USDC_MINT,
             amount: outAmountToken,
             slippageBps: params.slippageBps,
-            maxRetries: LADDER_MAX_RETRIES,
+            maxRetries: waveRetries,
           });
 
           if (!sellRes.ok) {
