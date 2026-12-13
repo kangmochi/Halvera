@@ -17,6 +17,7 @@ import {
 } from "@solana/kit";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { GET as getQuoteCurve } from "../src/app/api/quote-curve/route";
 import { POST as postSwapExecute } from "../src/app/api/swap/execute/route";
 import { POST as postSwapOrder } from "../src/app/api/swap/order/route";
 import { JupiterApiError, JupiterClient } from "../src/lib/jupiter";
@@ -27,8 +28,10 @@ import {
   signOrderToken,
   verifyAndConsumeOrderToken,
   verifyEd25519Signature,
+  verifyOrderTransactionBinding,
 } from "../src/lib/security/order-token";
 import {
+  quoteCurveRateLimiter,
   swapExecuteRateLimiter,
   swapOrderRateLimiter,
 } from "../src/lib/security/rate-limit";
@@ -1516,5 +1519,185 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
         slippageBps: 50,
       })
     ).rejects.toBeInstanceOf(JupiterApiError);
+  }, 15_000);
+
+  it("QA patches (F-A, F-D, F-E, F-F, F-H): fail-closed empty binding, audit fail-fast 409 (0 Jup calls), bounded concurrency, and clean upstream 429 headers", async () => {
+    quoteCurveRateLimiter.reset();
+    // F-H: verifyOrderTransactionBinding fails closed when both hashes are missing
+    const unsignedB64 = buildWireTransaction(0, TAKER, [makeJupiterSwapIx(TAKER)]);
+    const missingBinding = verifyOrderTransactionBinding(unsignedB64, {
+      gasless: false,
+      messageHash: null,
+      coreIxHash: null,
+    });
+    expect(missingBinding.ok).toBe(false);
+
+    // F-A + F-D: active mintAuthority with positive medianReturn & NO cached quote fails fast 409 with 0 Jupiter calls
+    const MINT = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm";
+    const posBuckets = [0, 5, 15, 60, 300].map((delaySec) => ({
+      delaySec: delaySec as 0 | 5 | 15 | 60 | 300,
+      medianReturn: 0.05,
+      winRate: 0.9,
+      sampleSize: 6,
+      lowSample: false,
+      tickFillCount: 6,
+      fallbackFillCount: 0,
+      openEventCount: 0,
+    }));
+    const mkCurve = (horizon: "15m" | "1h" | "4h") => ({
+      horizon,
+      buckets: posBuckets,
+      events: [],
+      totalQualifyingEvents: 6,
+      realizedEventCount: 6,
+      openEventCount: 0,
+      fallbackFillCount: 0,
+      lowSample: false,
+    });
+    const curves = {
+      "15m": mkCurve("15m"),
+      "1h": mkCurve("1h"),
+      "4h": mkCurve("4h"),
+    } as const;
+    auditResponseCache.set(
+      `audit:${MINT}`,
+      {
+        mint: MINT,
+        horizon: "1h",
+        token: {
+          address: MINT,
+          name: "MintActiveToken",
+          symbol: "MAT",
+          decimals: 6,
+          imageUrl: null,
+          gtScore: 70,
+          gtScoreDetails: null,
+          mintAuthorityActive: true,
+          freezeAuthorityActive: false,
+          mintAuthorityRaw: "yes",
+          freezeAuthorityRaw: "no",
+          holderCount: 1000,
+        },
+        primaryPool: null,
+        ohlcvBackdrop: [],
+        anchorMode: "pool_whale_flow_24h",
+        anchorModeNote: null,
+        traderAudit: {
+          totalTopTradersScanned: 10,
+          excludedBotCount: 0,
+          inactiveTraderCount: 0,
+          excludedAnomalousCount: 0,
+          excludedBots: [],
+          evaluatedTraders: [],
+        },
+        risk: {
+          mintAuthorityActive: true,
+          freezeAuthorityActive: false,
+          recentLpDrainDetected: false,
+          lpDrainPct: null,
+          top10HolderPct: 20,
+          gtScore: 70,
+        },
+        liquidityEvents: { supported: false, events: [], totalRemovedUsd: 0, note: null },
+        topHolders: { holders: [], top10Percentage: 20, lastUpdatedAt: null },
+        activeCurve: curves["1h"],
+        curvesByHorizon: curves,
+        attribution: {
+          text: "Data by Coingecko API",
+          url: "https://www.coingecko.com/en/api",
+          disclaimer: HALVERA_DISCLAIMER,
+        },
+        meta: {
+          coingeckoCalls: 0,
+          cached: true,
+          coalesced: false,
+          durationMs: 1,
+          generatedAt: new Date().toISOString(),
+        },
+      },
+      60_000,
+      60_000
+    );
+
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const failFastRes = await postSwapOrder(
+      new NextRequest("http://localhost:3000/api/swap/order", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.96" },
+        body: JSON.stringify({
+          mint: MINT,
+          taker: TAKER,
+          sizeUsd: 100,
+          delaySec: 15,
+          horizon: "1h",
+          slippageBps: 50,
+        }),
+      })
+    );
+    expect(failFastRes.status).toBe(409);
+    const failFastBody = (await failFastRes.json()) as {
+      code: string;
+      edgeGate: { state: string; flags: string[] };
+    };
+    expect(failFastBody.code).toBe("EDGE_GATE_BLOCKED");
+    expect(failFastBody.edgeGate.state).toBe("BLOCKED");
+    expect(failFastBody.edgeGate.flags).toContain("MINT_AUTHORITY_ACTIVE");
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // F-E: bounded concurrency <= 2 on JupiterClient.fetchRoundTripLadder
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const pacedClient = new JupiterClient({
+      apiKey: "test-key",
+      fetchImpl: (async (input) => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        const u = new URL(String(input));
+        const amt = BigInt(u.searchParams.get("amount") ?? "1000000");
+        return new Response(
+          JSON.stringify({
+            inputMint: u.searchParams.get("inputMint"),
+            outputMint: u.searchParams.get("outputMint"),
+            inAmount: amt.toString(),
+            outAmount: ((amt * 995n) / 1000n).toString(),
+            slippageBps: 50,
+            priceImpactPct: "-0.002",
+            routePlan: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }) as typeof fetch,
+    });
+    const pacedRes = await pacedClient.fetchRoundTripLadder({
+      mint: MINT,
+      userSizeUsd: 1000,
+      slippageBps: 50,
+    });
+    expect(pacedRes.ladder.length).toBe(5);
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+
+    // F-F: upstream Jupiter 429 on /api/quote-curve omits misleading Halvera X-RateLimit-Remaining
+    process.env.JUPITER_API_KEY = process.env.JUPITER_API_KEY || "test-key";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ error: "Too Many Requests" }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "0" },
+        })
+      )
+    );
+    const upstream429Res = await getQuoteCurve(
+      new NextRequest(
+        `http://localhost:3000/api/quote-curve?mint=${MINT}&userSizeUsd=1000&slippageBps=50`,
+        { headers: { "x-real-ip": "198.51.100.97" } }
+      )
+    );
+    expect(upstream429Res.status).toBe(429);
+    expect(upstream429Res.headers.get("X-RateLimit-Remaining")).toBeNull();
+    expect(upstream429Res.headers.get("Retry-After")).toBeTruthy();
   }, 15_000);
 });

@@ -13,7 +13,7 @@ import {
   getTransactionDecoder,
 } from "@solana/kit";
 import { TtlCache } from "./coalesce";
-import { isValidSolanaAddress } from "./schemas";
+import { isValidSolanaAddress } from "./address";
 import {
   COMPUTE_BUDGET_PROGRAM_ID,
   LIGHTHOUSE_PROGRAM_ID,
@@ -226,7 +226,10 @@ export function verifyOrderTransactionBinding(
   bound: Pick<VerifiedOrderToken, "gasless" | "messageHash" | "coreIxHash">
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   if (!bound.messageHash && !bound.coreIxHash) {
-    return { ok: true };
+    return {
+      ok: false,
+      reason: "Order token is missing cryptographic transaction binding hashes.",
+    };
   }
   const actual = computeTransactionBinding(signedTransactionBase64);
   if (!actual) {

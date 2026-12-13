@@ -678,6 +678,28 @@ describe("sizing engine — Step 5 & 6: BigInt RT cost, S_max & Edge Gate", () =
       freezeAuthorityActive: true,
       recentLpDrainDetected: false,
     }).hasCriticalRisk).toBe(true);
+
+    // 8. BLOCKED (F-A): active mint authority must be CRITICAL/BLOCKED even with high positive Net EV & revoked freeze
+    const blockedMintAuth = evaluateEdgeGate({
+      medianReturn: 0.08,
+      sampleSize: 6,
+      userSizeUsd: 1_000,
+      ladder,
+      risk: {
+        mintAuthorityActive: true,
+        freezeAuthorityActive: false,
+        recentLpDrainDetected: false,
+        top10HolderPct: 18,
+      },
+    });
+    expect(blockedMintAuth.state).toBe("BLOCKED");
+    expect(blockedMintAuth.requiresOverride).toBe(true);
+    expect(blockedMintAuth.flags).toContain("MINT_AUTHORITY_ACTIVE");
+    expect(evaluateTokenRisk({
+      mintAuthorityActive: true,
+      freezeAuthorityActive: false,
+      recentLpDrainDetected: false,
+    }).hasCriticalRisk).toBe(true);
   });
 });
 

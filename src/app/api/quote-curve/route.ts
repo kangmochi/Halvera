@@ -53,16 +53,20 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       },
     });
   } catch (err) {
-    const status =
-      err instanceof JupiterApiError && err.status === 429 ? 429 : 502;
+    const isUpstream429 = err instanceof JupiterApiError && err.status === 429;
+    const status = isUpstream429 ? 429 : 502;
     return NextResponse.json(
       {
-        error: "Upstream Jupiter quote-curve fetch failed",
+        error: isUpstream429
+          ? "Upstream Jupiter rate limit exceeded; retry shortly"
+          : "Upstream Jupiter quote-curve fetch failed",
         code: "UPSTREAM_JUPITER_ERROR",
       },
       {
         status,
-        headers: { ...rateHeaders, "Cache-Control": "no-store" },
+        headers: isUpstream429
+          ? { "Cache-Control": "no-store", "Retry-After": "15" }
+          : { ...rateHeaders, "Cache-Control": "no-store" },
       }
     );
   }

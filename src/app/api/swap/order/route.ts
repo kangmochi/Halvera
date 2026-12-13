@@ -1,6 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
+import { CoinGeckoApiError } from "@/lib/coingecko";
 import { JupiterApiError, JupiterClient } from "@/lib/jupiter";
-import { evaluateEdgeGate, usdToUsdcBaseUnits } from "@/lib/math/sizing";
+import {
+  evaluateTokenRisk,
+  type RiskFlagCode,
+} from "@/lib/math/guards";
+import {
+  evaluateEdgeGate,
+  MIN_SAMPLE_SIZE,
+  usdToUsdcBaseUnits,
+  type EdgeGateEvaluation,
+} from "@/lib/math/sizing";
 import { normalizeSolanaMint, USDC_MINT } from "@/lib/presets";
 import {
   computeTransactionBinding,
@@ -21,7 +31,10 @@ import {
   verifySwapTransaction,
 } from "@/lib/security/tx-verify";
 import { runTokenAudit } from "@/lib/services/audit-service";
-import { runQuoteCurve } from "@/lib/services/quote-service";
+import {
+  getCachedQuoteCurve,
+  runQuoteCurve,
+} from "@/lib/services/quote-service";
 
 export const maxDuration = 30;
 export const dynamic = "force-dynamic";
@@ -178,18 +191,78 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
+  let stage: "audit" | "quote" | "order" = "audit";
   try {
-    // Server-side Edge Gate re-evaluation against cached (or coalesced) audit + quote curve
-    const [audit, quoteCurve] = await Promise.all([
-      runTokenAudit(normalizedMint, horizon),
-      runQuoteCurve(normalizedMint, sizeUsd, slippageBps),
-    ]);
-
+    // 1. Evaluate CoinGecko audit first so tokens already blocked by critical risk
+    //    or non-positive/missing edge fail fast with 409 EDGE_GATE_BLOCKED (0 Jupiter calls)
+    const audit = await runTokenAudit(normalizedMint, horizon);
     const curve = audit.curvesByHorizon[horizon];
     const bucket = curve.buckets.find((b) => b.delaySec === delaySec);
+    const medianReturn = bucket?.medianReturn ?? null;
+    const sampleSize = bucket?.sampleSize ?? 0;
+    const riskEval = evaluateTokenRisk(audit.risk);
+
+    const auditGuaranteesBlock =
+      !overrideBlockedGate &&
+      (riskEval.hasCriticalRisk ||
+        medianReturn === null ||
+        sampleSize === 0 ||
+        medianReturn <= 0);
+
+    const cachedQuote = getCachedQuoteCurve(normalizedMint, sizeUsd, slippageBps);
+
+    if (auditGuaranteesBlock && !cachedQuote) {
+      const flags: RiskFlagCode[] = [...riskEval.flags];
+      const reasons: string[] = [...riskEval.reasons];
+      if (sampleSize < MIN_SAMPLE_SIZE) {
+        flags.push("LOW_SAMPLE");
+        reasons.push(`LOW SAMPLE (n = ${sampleSize} < ${MIN_SAMPLE_SIZE}).`);
+      }
+      if (medianReturn === null || sampleSize === 0) {
+        flags.push("NO_REALIZED_EVENTS");
+        reasons.push("No realized delay-decay events available to confirm positive edge.");
+      } else if (medianReturn <= 0) {
+        flags.push("NEGATIVE_NET_EV");
+        reasons.push(
+          `Delayed median return is ${(medianReturn * 100).toFixed(2)}% (<= 0%) before round-trip slippage.`
+        );
+      }
+
+      const preBlockGate: EdgeGateEvaluation = {
+        state: "BLOCKED",
+        netEv: null,
+        medianReturn,
+        rtCost: null,
+        sMaxUsd: 0,
+        userSizeUsd: sizeUsd,
+        sampleSize,
+        routable: true,
+        requiresOverride: true,
+        flags,
+        reasons,
+      };
+      return NextResponse.json(
+        {
+          error:
+            "Order blocked by Halvera Edge Gate. Reduce size below S_max or confirm manual Risk Override.",
+          code: "EDGE_GATE_BLOCKED",
+          edgeGate: preBlockGate,
+        },
+        {
+          status: 409,
+          headers: { ...rateHeaders, "Cache-Control": "no-store" },
+        }
+      );
+    }
+
+    // 2. Fetch (or reuse cached) Jupiter round-trip quote ladder for full Edge Gate + drift check
+    stage = "quote";
+    const quoteCurve =
+      cachedQuote ?? (await runQuoteCurve(normalizedMint, sizeUsd, slippageBps));
+
     const edgeGate = evaluateEdgeGate({
-      medianReturn: bucket?.medianReturn ?? null,
-      sampleSize: bucket?.sampleSize ?? 0,
+      medianReturn,
+      sampleSize,
       userSizeUsd: sizeUsd,
       ladder: quoteCurve.ladder,
       risk: audit.risk,
@@ -210,6 +283,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    stage = "order";
     const rawUsdcAmount = usdToUsdcBaseUnits(sizeUsd);
     const jupiter = new JupiterClient();
     const orderRes = await jupiter.getOrder({
@@ -375,6 +449,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     const txBinding = computeTransactionBinding(order.transaction);
+    if (!txBinding) {
+      return NextResponse.json(
+        {
+          error:
+            "Failed to compute cryptographic transaction binding for approved Jupiter order.",
+          code: "TX_VERIFICATION_FAILED",
+          verificationCode: "TRANSACTION_BINDING_FAILED",
+        },
+        {
+          status: 422,
+          headers: { ...rateHeaders, "Cache-Control": "no-store" },
+        }
+      );
+    }
+
     const approvedFeePayer =
       order.gasless && order.signatureFeePayer ? order.signatureFeePayer : taker;
     const orderToken = signOrderToken({
@@ -383,8 +472,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       feePayer: approvedFeePayer,
       gasless: order.gasless,
       slippageBps,
-      messageHash: txBinding?.messageHash ?? null,
-      coreIxHash: txBinding?.coreIxHash ?? null,
+      messageHash: txBinding.messageHash,
+      coreIxHash: txBinding.coreIxHash,
     });
 
     return NextResponse.json(
@@ -410,16 +499,39 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       }
     );
   } catch (err) {
-    const status =
-      err instanceof JupiterApiError && err.status === 429 ? 429 : 502;
+    const isUpstream429 =
+      (err instanceof JupiterApiError && err.status === 429) ||
+      (err instanceof CoinGeckoApiError && err.status === 429);
+    const status = isUpstream429 ? 429 : 502;
+    const code =
+      stage === "audit"
+        ? "UPSTREAM_AUDIT_ERROR"
+        : stage === "quote"
+          ? "UPSTREAM_QUOTE_ERROR"
+          : "UPSTREAM_ORDER_ERROR";
+    const errorMessage =
+      stage === "audit"
+        ? isUpstream429
+          ? "Upstream CoinGecko rate limit exceeded while evaluating Edge Gate; retry shortly"
+          : "Failed to fetch CoinGecko audit while evaluating Edge Gate"
+        : stage === "quote"
+          ? isUpstream429
+            ? "Upstream Jupiter rate limit exceeded while fetching quote ladder; retry shortly"
+            : "Failed to fetch Jupiter quote ladder while evaluating Edge Gate"
+          : isUpstream429
+            ? "Upstream Jupiter rate limit exceeded while preparing swap order; retry shortly"
+            : "Failed to prepare Jupiter Swap V2 order";
     return NextResponse.json(
       {
-        error: "Failed to prepare Jupiter Swap V2 order",
-        code: "SWAP_ORDER_ERROR",
+        error: errorMessage,
+        code,
+        stage,
       },
       {
         status,
-        headers: { ...rateHeaders, "Cache-Control": "no-store" },
+        headers: isUpstream429
+          ? { "Cache-Control": "no-store", "Retry-After": "15" }
+          : { ...rateHeaders, "Cache-Control": "no-store" },
       }
     );
   }

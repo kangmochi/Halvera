@@ -1,11 +1,13 @@
-import { isAddress } from "@solana/kit";
 import { z } from "zod";
 import { normalizeSolanaMint, USDC_MINT } from "../presets";
+import {
+  BASE58_ADDRESS_REGEX,
+  BASE64_TX_REGEX,
+  isValidSolanaAddress,
+} from "./address";
 
-export const BASE58_ADDRESS_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+export { BASE58_ADDRESS_REGEX, BASE64_TX_REGEX, isValidSolanaAddress };
 export const BASE58_SIGNATURE_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
-export const BASE64_TX_REGEX =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 export const REQUEST_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/;
@@ -47,7 +49,7 @@ export const solanaAddressSchema = z
   .min(32, "Invalid Solana address length")
   .max(44, "Invalid Solana address length")
   .refine(
-    (val) => BASE58_ADDRESS_REGEX.test(val) && isAddress(val),
+    (val) => isValidSolanaAddress(val),
     "Must be a valid 32-byte base58 Solana address (32-44 chars, no 0/O/I/l or special characters)"
   );
 
@@ -151,10 +153,6 @@ export const swapExecuteBodySchema = z
   .strict();
 
 export type SwapExecuteBody = z.infer<typeof swapExecuteBodySchema>;
-
-export function isValidSolanaAddress(value: string): boolean {
-  return BASE58_ADDRESS_REGEX.test(value) && isAddress(value);
-}
 
 export function formatValidationError(error: z.ZodError): {
   error: string;

@@ -294,7 +294,7 @@ export interface EdgeGateInput {
  *            userSizeUsd <= S_max, no critical or elevated token risk.
  * - WARN:    0 < Net_EV <= +0.005 OR LOW SAMPLE (n < 3) OR elevated LP/holder concentration risk.
  * - BLOCKED: Net_EV <= 0 (userSizeUsd > S_max) OR NO_ROUTES_FOUND OR no realized events
- *            OR critical freeze/LP-drain risk (requires explicit manual Risk Override toggle).
+ *            OR critical freeze/mint/LP-drain risk (requires explicit manual Risk Override toggle).
  */
 export function evaluateEdgeGate(input: EdgeGateInput): EdgeGateEvaluation {
   const userSizeUsd = assertPositiveFiniteNumber(input.userSizeUsd, "userSizeUsd");

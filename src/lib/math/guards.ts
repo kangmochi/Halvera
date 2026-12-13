@@ -154,7 +154,7 @@ export function evaluateTokenRisk(risk?: TokenRiskAssessment): EvaluatedTokenRis
   }
 
   if (risk.mintAuthorityActive === true) {
-    hasElevatedRisk = true;
+    hasCriticalRisk = true;
     flags.push("MINT_AUTHORITY_ACTIVE");
     reasons.push("Token mint authority is active (supply can be inflated).");
   }

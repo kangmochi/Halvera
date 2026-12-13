@@ -3,7 +3,7 @@ import {
   getCompiledTransactionMessageDecoder,
   getTransactionDecoder,
 } from "@solana/kit";
-import { BASE64_TX_REGEX, isValidSolanaAddress } from "./schemas";
+import { BASE64_TX_REGEX, isValidSolanaAddress } from "./address";
 
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111" as const;
 export const SPL_TOKEN_PROGRAM_ID =

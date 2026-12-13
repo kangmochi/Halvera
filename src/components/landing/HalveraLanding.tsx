@@ -13,7 +13,7 @@ import {
   normalizeSolanaMint,
   USDC_MINT,
 } from "@/lib/presets";
-import { isValidSolanaAddress } from "@/lib/security/schemas";
+import { isValidSolanaAddress } from "@/lib/security/address";
 
 const TICKER_ITEMS =
   "TICK-LEVEL REPLAY · MEV BOT EXCLUSION (>300 BUYS) · 2-LEG JUPITER V2 RT COST · EXACT BIGINT S_MAX · ED25519 PRE-SIGN VERIFY · ZERO CLIENT RPC · DATA BY COINGECKO API · ";

@@ -136,9 +136,57 @@ function parseNonZeroErrorCode(value: unknown): string | null {
   return null;
 }
 
+const LADDER_MAX_CONCURRENCY = 2;
+const LADDER_PACE_MS = 180;
+const LADDER_MAX_RETRIES = 2;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  paceMs: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let firstError: unknown = null;
+  let failed = false;
+
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const workers = Array.from({ length: workerCount }, async (_, workerIdx) => {
+    if (workerIdx > 0 && paceMs > 0) {
+      await new Promise((r) => setTimeout(r, workerIdx * paceMs));
+    }
+    let handled = 0;
+    while (!failed) {
+      const current = nextIndex;
+      if (current >= items.length) return;
+      nextIndex += 1;
+      if (handled > 0 && paceMs > 0) {
+        await new Promise((r) => setTimeout(r, paceMs));
+      }
+      handled += 1;
+      try {
+        results[current] = await fn(items[current]!, current);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (failed) {
+    throw firstError;
+  }
+  return results;
+}
+
 /**
  * Typed server-only Jupiter Swap V2 client with BigInt base-unit scaling,
- * Wave 1 + Wave 2 parallel 2-leg round-trip quote ladder, and call counter.
+ * Wave 1 + Wave 2 bounded-concurrency 2-leg round-trip quote ladder, and call counter.
  */
 export class JupiterClient {
   private readonly apiKey: string;
@@ -368,12 +416,12 @@ export class JupiterClient {
 
     const sizes = Array.from(sizeSet).sort((a, b) => a - b);
 
-    // Wave 1 (staggered parallel to respect Jupiter free-tier burst limit): Buy leg USDC(S) -> mint(Q)
-    const wave1 = await Promise.all(
-      sizes.map(async (sizeUsd, idx) => {
-        if (idx > 0) {
-          await new Promise((r) => setTimeout(r, idx * 90));
-        }
+    // Wave 1 (bounded concurrency to avoid Jupiter burst 429s): Buy leg USDC(S) -> mint(Q)
+    const wave1 = await mapWithConcurrency(
+      sizes,
+      LADDER_MAX_CONCURRENCY,
+      LADDER_PACE_MS,
+      async (sizeUsd) => {
         const inAmountUsdc = usdToUsdcBaseUnits(sizeUsd);
         try {
           const buyRes = await this.getOrder({
@@ -381,6 +429,7 @@ export class JupiterClient {
             outputMint: normalizedMint,
             amount: inAmountUsdc,
             slippageBps: params.slippageBps,
+            maxRetries: LADDER_MAX_RETRIES,
           });
           return { sizeUsd, inAmountUsdc, buyRes };
         } catch (err) {
@@ -397,15 +446,15 @@ export class JupiterClient {
             },
           };
         }
-      })
+      }
     );
 
-    // Wave 2 (staggered parallel): Sell leg mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
-    const ladder = await Promise.all(
-      wave1.map(async (leg1, idx): Promise<QuoteLadderPoint> => {
-        if (idx > 0) {
-          await new Promise((r) => setTimeout(r, idx * 90));
-        }
+    // Wave 2 (bounded concurrency): Sell leg mint(Q) -> USDC(S_back) using exact Wave 1 outAmount
+    const ladder = await mapWithConcurrency(
+      wave1,
+      LADDER_MAX_CONCURRENCY,
+      LADDER_PACE_MS,
+      async (leg1): Promise<QuoteLadderPoint> => {
         if (!leg1.buyRes.ok) {
           return {
             sizeUsd: leg1.sizeUsd,
@@ -423,6 +472,7 @@ export class JupiterClient {
             outputMint: USDC_MINT,
             amount: outAmountToken,
             slippageBps: params.slippageBps,
+            maxRetries: LADDER_MAX_RETRIES,
           });
 
           if (!sellRes.ok) {
@@ -467,7 +517,7 @@ export class JupiterClient {
             errorCode: "NO_ROUTES_FOUND",
           };
         }
-      })
+      }
     );
 
     const unroutableCount = ladder.filter((pt) => !pt.routable).length;

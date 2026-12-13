@@ -368,7 +368,7 @@ export function TerminalSwapTicket({
             />
             <span>
               <strong className="font-mono text-white">Manual Risk Override:</strong>{" "}
-              I acknowledge Edge Gate is BLOCKED and explicitly override server-side 409 gating.
+              I acknowledge Edge Gate is BLOCKED and override server-side Edge Gate and quote-drift checks (pre-sign transaction verification, program allowlist, and slippage cap remain enforced).
             </span>
           </label>
         ) : null}

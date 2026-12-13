@@ -7,10 +7,11 @@ import {
   findPresetByMint,
   normalizeSolanaMint,
   TOKEN_PRESETS,
+  USDC_MINT,
   type ExecutableDelaySec,
   type HoldHorizon,
 } from "@/lib/presets";
-import { isValidSolanaAddress } from "@/lib/security/schemas";
+import { isValidSolanaAddress } from "@/lib/security/address";
 import type { AuditResponse } from "@/lib/services/audit-service";
 import type { QuoteCurveResponse } from "@/lib/services/quote-service";
 
@@ -92,7 +93,8 @@ export function useHalveraWorkbench(
   const [quoteCurve, setQuoteCurve] = useState<QuoteCurveResponse | null>(null);
   const [auditLoading, setAuditLoading] = useState<boolean>(true);
   const [quoteLoading, setQuoteLoading] = useState<boolean>(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
   const [visitedSnapshots, setVisitedSnapshots] = useState<
     Record<string, VisitedTokenSnapshot>
   >({});
@@ -112,7 +114,7 @@ export function useHalveraWorkbench(
       const controller = new AbortController();
       auditAbortRef.current = controller;
       setAuditLoading(true);
-      setErrorMsg(null);
+      setAuditError(null);
 
       try {
         const res = await fetch(
@@ -126,6 +128,7 @@ export function useHalveraWorkbench(
           );
         }
         setAudit(json);
+        setAuditError(null);
         const normMint = normalizeSolanaMint(json.mint);
         setVisitedSnapshots((prev) => ({
           ...prev,
@@ -138,7 +141,7 @@ export function useHalveraWorkbench(
         }));
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setErrorMsg(
+        setAuditError(
           err instanceof Error
             ? err.message
             : "Failed to load CoinGecko audit."
@@ -158,6 +161,7 @@ export function useHalveraWorkbench(
       const controller = new AbortController();
       quoteAbortRef.current = controller;
       setQuoteLoading(true);
+      setQuoteError(null);
 
       try {
         const res = await fetch(
@@ -175,14 +179,13 @@ export function useHalveraWorkbench(
           );
         }
         setQuoteCurve(json);
+        setQuoteError(null);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setErrorMsg(
-          (prev) =>
-            prev ??
-            (err instanceof Error
-              ? err.message
-              : "Failed to load Jupiter quotes.")
+        setQuoteError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load Jupiter quotes."
         );
       } finally {
         if (!controller.signal.aborted) {
@@ -224,6 +227,12 @@ export function useHalveraWorkbench(
       if (!isValidSolanaAddress(cleaned)) {
         setMintInputError(
           "Invalid Solana base58 mint address (32–44 chars, no 0/O/I/l)."
+        );
+        return false;
+      }
+      if (normalizeSolanaMint(cleaned) === USDC_MINT) {
+        setMintInputError(
+          "USDC is the quote currency — paste a target Solana SPL token mint to audit."
         );
         return false;
       }
@@ -341,6 +350,8 @@ export function useHalveraWorkbench(
     findPresetByMint(normalizedActiveMint)?.symbol ??
     normalizedActiveMint.slice(0, 6)
   ).toUpperCase();
+
+  const errorMsg = auditError ?? quoteError;
 
   return {
     activeMint,

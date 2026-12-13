@@ -15,6 +15,7 @@ const STATIC_FORBIDDEN_PATTERNS: ReadonlyArray<{
   { name: "COINGECKO_PRO_API_KEY_NAME", regex: /COINGECKO_PRO_API_KEY/i },
   { name: "JUPITER_API_KEY_NAME", regex: /JUPITER_API_KEY/i },
   { name: "SOLANA_RPC_URL_NAME", regex: /SOLANA_RPC_URL/i },
+  { name: "ORDER_TOKEN_SECRET_NAME", regex: /ORDER_TOKEN_SECRET/i },
   { name: "COINGECKO_PRO_HEADER", regex: /x-cg-pro-api-key/i },
   { name: "COINGECKO_PRO_HOST", regex: /pro-api\.coingecko\.com/i },
   { name: "COINGECKO_PRO_KEY_PREFIX", regex: /\bCG-[A-Za-z0-9]{10,}/ },
@@ -69,6 +70,7 @@ function loadActualSecretPatterns(): Array<{ name: string; literal: string }> {
     "COINGECKO_PRO_API_KEY",
     "JUPITER_API_KEY",
     "SOLANA_RPC_URL",
+    "ORDER_TOKEN_SECRET",
   ] as const;
   const secretKeySet = new Set<string>(secretKeys);
   const patterns: Array<{ name: string; literal: string }> = [];

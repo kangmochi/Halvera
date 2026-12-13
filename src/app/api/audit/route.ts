@@ -63,7 +63,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       },
       {
         status,
-        headers: { ...rateHeaders, "Cache-Control": "no-store" },
+        headers:
+          status === 429
+            ? { "Cache-Control": "no-store", "Retry-After": "15" }
+            : { ...rateHeaders, "Cache-Control": "no-store" },
       }
     );
   }

@@ -17,8 +17,10 @@ import {
   COINGECKO_ATTRIBUTION_TEXT,
   COINGECKO_ATTRIBUTION_URL,
   HALVERA_DISCLAIMER,
+  normalizeSolanaMint,
+  USDC_MINT,
 } from "@/lib/presets";
-import { isValidSolanaAddress } from "@/lib/security/schemas";
+import { isValidSolanaAddress } from "@/lib/security/address";
 import { TerminalBlotter } from "./TerminalBlotter";
 import { TerminalSwapTicket } from "./TerminalSwapTicket";
 
@@ -58,7 +60,9 @@ export function TerminalWorkspace() {
   const searchParams = useSearchParams();
   const initialMint = useMemo(() => {
     const param = searchParams.get("mint")?.trim() ?? "";
-    return isValidSolanaAddress(param) ? param : undefined;
+    return isValidSolanaAddress(param) && normalizeSolanaMint(param) !== USDC_MINT
+      ? param
+      : undefined;
   }, [searchParams]);
 
   const {
@@ -89,7 +93,16 @@ export function TerminalWorkspace() {
 
   function handleSubmitMint(e: React.FormEvent) {
     e.preventDefault();
-    submitMint();
+    const cleaned = mintInput.trim();
+    if (submitMint(cleaned) && typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("mint", cleaned);
+      window.history.replaceState(
+        null,
+        "",
+        `${url.pathname}?${url.searchParams.toString()}`
+      );
+    }
   }
 
   function handleQuickSelectSize(sz: number) {

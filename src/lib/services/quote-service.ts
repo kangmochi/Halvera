@@ -29,6 +29,24 @@ export interface QuoteCurveResponse {
 
 export const quoteCurveCache = new TtlCache<QuoteCurveResponse>(200);
 
+export function getCachedQuoteCurve(
+  mint: string,
+  userSizeUsd: number,
+  slippageBps: number
+): QuoteCurveResponse | null {
+  const normalizedMint = normalizeSolanaMint(mint);
+  const roundedSize = Math.round(userSizeUsd * 100) / 100;
+  const isStandardSize = (STANDARD_SIZE_LADDER_USD as readonly number[]).includes(
+    roundedSize
+  );
+  const exactKey = `quote:${normalizedMint}:${roundedSize}:${slippageBps}`;
+  const standardKey = `quote:${normalizedMint}:standard:${slippageBps}`;
+  const cached =
+    quoteCurveCache.get(exactKey) ??
+    (isStandardSize ? quoteCurveCache.get(standardKey) : null);
+  return cached && !cached.stale ? cached.value : null;
+}
+
 export interface RunQuoteCurveOptions {
   readonly fetchImpl?: typeof fetch;
   readonly bypassCache?: boolean;
