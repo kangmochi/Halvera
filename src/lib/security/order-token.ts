@@ -166,9 +166,32 @@ export function computeTransactionBinding(
     const numWritableNonSigners =
       staticAccounts.length - numSigners - numReadonlyNonSigners;
 
-    const describeStaticAccount = (idx: number): string => {
+    const altLookups =
+      compiledMsg.version === 0 && "addressTableLookups" in compiledMsg
+        ? compiledMsg.addressTableLookups ?? []
+        : [];
+
+    // Resolve v0 ALT account indices to canonical (tableAddress, entryIndex, W|R)
+    // so wallet Lighthouse/ComputeBudget injections that append extra ALT entries
+    // or static accounts do not alter core swap instruction bindings.
+    const resolvedAltAccounts: string[] = [];
+    for (const lookup of altLookups) {
+      const table = String(lookup.lookupTableAddress);
+      for (const wIdx of lookup.writableIndexes) {
+        resolvedAltAccounts.push(`alt:${table}:${wIdx}:W`);
+      }
+    }
+    for (const lookup of altLookups) {
+      const table = String(lookup.lookupTableAddress);
+      for (const rIdx of lookup.readonlyIndexes) {
+        resolvedAltAccounts.push(`alt:${table}:${rIdx}:R`);
+      }
+    }
+
+    const describeAccount = (idx: number): string => {
       if (idx >= staticAccounts.length) {
-        return `alt:${idx - staticAccounts.length}`;
+        const altPos = idx - staticAccounts.length;
+        return resolvedAltAccounts[altPos] ?? `alt-oob:${altPos}`;
       }
       const isSigner = idx < numSigners;
       const isWritable = isSigner
@@ -181,17 +204,7 @@ export function computeTransactionBinding(
     coreHash.update(`v:${String(compiledMsg.version)}\n`);
     coreHash.update(`bh:${String(compiledMsg.lifetimeToken)}\n`);
     coreHash.update(`ns:${numSigners}\n`);
-    coreHash.update(`fp:${describeStaticAccount(0)}\n`);
-
-    const altLookups =
-      compiledMsg.version === 0 && "addressTableLookups" in compiledMsg
-        ? compiledMsg.addressTableLookups ?? []
-        : [];
-    for (const lookup of altLookups) {
-      coreHash.update(
-        `alt:${String(lookup.lookupTableAddress)}:${lookup.writableIndexes.join(",")}:${lookup.readonlyIndexes.join(",")}\n`
-      );
-    }
+    coreHash.update(`fp:${describeAccount(0)}\n`);
 
     for (const ix of compiledMsg.instructions) {
       const programId = staticAccounts[ix.programAddressIndex] ?? `idx:${ix.programAddressIndex}`;
@@ -202,7 +215,7 @@ export function computeTransactionBinding(
         continue;
       }
       const accTokens = (ix.accountIndices ?? []).map((idx) =>
-        describeStaticAccount(idx)
+        describeAccount(idx)
       );
       const dataHex = ix.data ? Buffer.from(ix.data).toString("hex") : "";
       coreHash.update(`ix:${programId}|${accTokens.join(",")}|${dataHex}\n`);

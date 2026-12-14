@@ -1053,10 +1053,13 @@ describe("Swap Routes & JupiterClient Hardening Regressions", () => {
     );
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // 4. Same token STILL valid after two 422 rejections, and accepts Phantom Lighthouse guard appended!
+    // 4. Same token STILL valid after two 422 rejections, and accepts Phantom Lighthouse guard + extra static/ALT accounts appended!
     const lighthouseIx: Instruction = {
       programAddress: address(LIGHTHOUSE_PROGRAM_ID),
-      accounts: [{ address: address(signer.address), role: AccountRole.READONLY }],
+      accounts: [
+        { address: address(signer.address), role: AccountRole.READONLY },
+        { address: address(ATTACKER), role: AccountRole.READONLY },
+      ],
       data: new Uint8Array([1, 0, 0, 0]),
     };
     const phantomUnsigned = buildWireTransaction(0, signer.address, [

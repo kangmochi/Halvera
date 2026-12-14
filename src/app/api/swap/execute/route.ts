@@ -199,6 +199,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     tokenCheck
   );
   if (!bindingCheck.ok) {
+    console.warn("[halvera/swap/execute] ORDER_TRANSACTION_MISMATCH", {
+      gasless: tokenCheck.gasless,
+      reason: bindingCheck.reason,
+      programIds: signedVerification.summary.programIds,
+      instructionCount: signedVerification.summary.instructionCount,
+      numSignerAccounts: signedVerification.summary.numSignerAccounts,
+    });
     return NextResponse.json(
       {
         error: bindingCheck.reason,
