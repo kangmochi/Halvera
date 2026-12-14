@@ -203,7 +203,7 @@ export function HalveraLanding() {
           >
             See where alpha
             <br />
-            <em className="font-editorial-italic font-normal text-white">halves</em>.
+            <em className="font-editorial-italic font-normal text-white">halves</em>
           </h1>
 
           <p className="hero-enter hero-d3 mt-7 max-w-[46ch] text-[16px] leading-[1.7] text-white/55">
@@ -294,7 +294,7 @@ export function HalveraLanding() {
                 A deterministic{" "}
                 <em className="font-editorial-italic font-normal">quant engine</em>,
                 <br />
-                auditing every fill.
+                auditing every fill
               </h2>
               <p className="mt-4 text-[15.5px] text-white/55">
                 Every calculation runs on live CoinGecko Analyst Pro ticks and
@@ -433,7 +433,7 @@ export function HalveraLanding() {
                   <div>
                     <div className="flex justify-between text-white/55">
                       <span>SECURITY &amp; MATH SUITE</span>
-                      <span className="text-white/90">59 / 59 PASS</span>
+                      <span className="text-white/90">60 / 60 PASS</span>
                     </div>
                     <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full bg-white/10">
                       <div className="h-full w-full bg-white/80" />
@@ -484,7 +484,7 @@ export function HalveraLanding() {
                   label: "Warm Vercel Edge CDN hit with 0 upstream API calls",
                 },
                 {
-                  val: "59/59",
+                  val: "60/60",
                   unit: "pass",
                   label: "Unit, 200-seed fuzz, Ed25519 tx-verify & security gates",
                 },
@@ -538,7 +538,7 @@ export function HalveraLanding() {
                 Leaving block-0
                 <br />
                 illusions{" "}
-                <em className="font-editorial-italic font-normal">behind</em>.
+                <em className="font-editorial-italic font-normal">behind</em>
               </h2>
             </div>
 
@@ -623,7 +623,7 @@ export function HalveraLanding() {
                 >
                   Three{" "}
                   <em className="font-editorial-italic font-normal">layers</em> of
-                  proof.
+                  proof
                 </h2>
                 <p className="mt-3 text-[15px] text-white/50">
                   {currentLayer.caption}
@@ -696,7 +696,7 @@ export function HalveraLanding() {
                 style={{ fontSize: "clamp(34px, 5vw, 54px)", lineHeight: 1.08 }}
               >
                 <em className="font-editorial-italic font-normal">Three</em>{" "}
-                non-negotiables.
+                non-negotiables
               </h2>
 
               <ol className="reveal mt-12 border-b border-white/[0.10]">
@@ -756,7 +756,7 @@ export function HalveraLanding() {
                 className="reveal font-editorial text-center text-white/95"
                 style={{ fontSize: "clamp(32px, 4.5vw, 48px)", lineHeight: 1.1 }}
               >
-                Questions worth asking.
+                Questions worth asking
               </h2>
 
               <div className="reveal mt-12">
@@ -838,7 +838,7 @@ export function HalveraLanding() {
               style={{ fontSize: "clamp(40px, 6.5vw, 76px)", lineHeight: 1.04 }}
             >
               Audit before you{" "}
-              <em className="font-editorial-italic font-normal">sign</em>.
+              <em className="font-editorial-italic font-normal">sign</em>
             </h2>
             <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
               <Link href="/terminal" className="btn-solid !px-7 !py-3.5 !text-[12.5px]">

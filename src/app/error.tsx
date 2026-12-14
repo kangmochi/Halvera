@@ -15,7 +15,7 @@ export default function GlobalError({
           Halvera Runtime Boundary
         </div>
         <h1 className="font-display text-3xl text-white">
-          Something interrupted the terminal.
+          Something interrupted the terminal
         </h1>
         <p className="text-sm leading-relaxed text-white/55">
           No transaction was signed or broadcast. You can retry the current view or return to the Halvera homepage.

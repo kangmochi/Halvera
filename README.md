@@ -9,7 +9,7 @@
 **Deterministic execution-delay alpha-decay workbench and slippage-gated Jupiter Swap V2 terminal for Solana long-tail tokens.**
 
 > **Built from scratch for the Long Tail: a CoinGecko API Hackathon on Solana (CoinGecko × Superteam), December 2026.**
-> **Live App:** [https://halvera.vercel.app](https://halvera.vercel.app) (`/`, [`/terminal`](https://halvera.vercel.app/terminal)) · **Track:** Trading & Financial Markets (*"Are the numbers right, and is the risk handled?"*)
+> **Live App:** [https://halvera.vercel.app](https://halvera.vercel.app) (`/`, [`/terminal`](https://halvera.vercel.app/terminal)) · **Demo Video (2m 36s):** [Watch on YouTube](https://youtu.be/MPazSciby_c) · **Track:** Trading & Financial Markets (*"Are the numbers right, and is the risk handled?"*)
 
 ---
 
@@ -21,6 +21,14 @@ Naive on-chain copy-trading and "top-trader" screens evaluate wallets at **block
 
 1. **Does the edge survive real execution delay?** — Deterministic tick-level event-study replay across `+0s / +5s / +15s / +60s / +5m` and standardized forward hold horizons (`15m / 1h / 4h`), excluding MEV/MM bots (`total_buy_count > 300`) and anomalous fills (`is_anomalous === true`), with clickable Solscan `tx_hash` citations for every non-fallback fill and transparent `1m OHLCV fallback` badges.
 2. **At what exact dollar size does Jupiter round-trip slippage kill the edge?** — Live 2-leg Jupiter Swap V2 round-trip quotes (`USDC → Token → USDC`) in exact `BigInt` base units compute `RT_cost(S)`, `Net_EV(d, H, S) = Median_R(d, H) - RT_cost(S)`, and the exact breakeven cap **`S_max`**. Both client and server enforce a fail-closed **Edge Gate (`OPEN` / `WARN` / `BLOCKED`)**, rejecting negative-EV, over-sized, or active-mint/freeze-authority orders with HTTP `409 Conflict` unless the trader confirms an explicit Manual Risk Override.
+
+---
+
+## Demo Video (2m 36s — Product Intro + Live Mainnet Swap)
+
+Watch the full hackathon submission walkthrough (product architecture intro + un-mocked Solana Mainnet `$BONK` audit, fail-closed Edge Gate, Phantom Wallet Standard signing, and finalized Solscan receipt):
+
+- **YouTube (1080p):** [https://youtu.be/MPazSciby_c](https://youtu.be/MPazSciby_c)
 
 ---
 
