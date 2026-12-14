@@ -1,7 +1,8 @@
-# Local secrets — NEVER commit this file
+# Local secrets & internal planning notes — NEVER commit
 .env
 .env.local
 .env.*.local
+BLUEPRINT.md
 
 # Dependencies & Next.js build
 node_modules/
